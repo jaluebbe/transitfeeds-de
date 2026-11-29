@@ -1,6 +1,6 @@
 """Log GTFS-RT service alerts: one line per new, changed or removed alert.
 
-Writes DATA_DIR/alerts_events.jsonl with event "new", "changed" or "gone"; the last
+Writes DATA_DIR/alerts_events_YYYYMMDD.jsonl.gz (UTC day) with event "new", "changed" or "gone"; the last
 known alerts are kept in DATA_DIR/alerts_state.json, so a restart does not repeat them.
 
 Environment:
@@ -14,6 +14,7 @@ Environment:
 Use --file FEED.pb --once to parse a saved feed instead of downloading.
 """
 import argparse
+import gzip
 import hashlib
 import json
 import logging
@@ -134,7 +135,8 @@ def run_once(path, state):
             rec = known.pop(alert_id)["rec"]
             events.append({"ts": ts, "event": "gone", "id": alert_id, "header": rec["header"]})
     if events:
-        with open(DATA_DIR / "alerts_events.jsonl", "a", encoding="utf-8") as f:
+        day = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y%m%d")
+        with gzip.open(DATA_DIR / f"alerts_events_{day}.jsonl.gz", "at", encoding="utf-8") as f:
             for e in events:
                 f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n")
     save_state(known)

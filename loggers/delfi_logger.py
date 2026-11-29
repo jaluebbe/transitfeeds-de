@@ -1,7 +1,8 @@
 """Log trip updates of selected routes from a GTFS-RT feed (e.g. DELFI via Mobilithek).
 
 Writes one JSON line per feed snapshot to DATA_DIR/trips_YYYYMMDD.jsonl.gz (UTC day)
-and one line per added/cancelled trip or trip with skipped stops to DATA_DIR/events.jsonl.
+and one line per added/cancelled trip or trip with skipped stops to
+DATA_DIR/events_YYYYMMDD.jsonl.gz.
 
 Environment:
   DELFI_URL        feed URL (required, e.g. the Mobilithek subscription URL)
@@ -112,25 +113,29 @@ def write_snapshot(feed_ts, trips):
 
 
 def write_events(feed_ts, trips, seen):
-    with open(DATA_DIR / "events.jsonl", "a", encoding="utf-8") as f:
-        for t in trips:
-            stops = t["stops"]
-            skipped = [s for s in stops if s[5] == 1]
-            if t["rel"] == 0 and not skipped:
-                continue
-            # Log again only when the trip's state changes
-            key = (t["rel"], len(skipped), skipped[0][0] if skipped else None)
-            if seen.get(t["id"]) == key:
-                continue
-            seen[t["id"]] = key
-            f.write(json.dumps({
-                "ts": feed_ts, "id": t["id"], "route": t["route"], "rel": t["rel"],
-                "date": t["date"], "start": t["start"], "dir": t["dir"],
-                "n_stops": len(stops),
-                "first_stop": stops[0][1] if stops else None,
-                "last_stop": stops[-1][1] if stops else None,
-                "skipped": [[s[0], s[1]] for s in skipped],
-            }, separators=(",", ":")) + "\n")
+    lines = []
+    for t in trips:
+        stops = t["stops"]
+        skipped = [s for s in stops if s[5] == 1]
+        if t["rel"] == 0 and not skipped:
+            continue
+        # Log again only when the trip's state changes
+        key = (t["rel"], len(skipped), skipped[0][0] if skipped else None)
+        if seen.get(t["id"]) == key:
+            continue
+        seen[t["id"]] = key
+        lines.append(json.dumps({
+            "ts": feed_ts, "id": t["id"], "route": t["route"], "rel": t["rel"],
+            "date": t["date"], "start": t["start"], "dir": t["dir"],
+            "n_stops": len(stops),
+            "first_stop": stops[0][1] if stops else None,
+            "last_stop": stops[-1][1] if stops else None,
+            "skipped": [[s[0], s[1]] for s in skipped],
+        }, separators=(",", ":")))
+    if lines:
+        day = datetime.fromtimestamp(feed_ts, timezone.utc).strftime("%Y%m%d")
+        with gzip.open(DATA_DIR / f"events_{day}.jsonl.gz", "at", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
 
 
 def run_once(path, state):
