@@ -24,6 +24,7 @@ other regions need their own.
 | `stations/filter_stations.py` | Reduce it to the stations of a filtered GTFS, one row per EVA number |
 | `numbers/train_numbers.py` | Train numbers of one day from the timetable, by line, station and departure |
 | `scripts/daily.sh` | Daily run of the above |
+| `scripts/archive.sh` | Repack the logs of finished days as zstd |
 
 ## Setup
 
@@ -62,6 +63,18 @@ the next station. `--stations` merges stations the timetable names by EVA number
 (`de:02000:8000147`) into their DHID (`de:02000:49950`). Checked on 23.11.2026
 against OpenBoards: 3511 departures found with the right number, 10 with another
 one, 57 not found.
+
+Logs of finished days (UTC) shrink 20-40x when repacked as one zstd stream with
+a long window: the loggers append each snapshot as its own gzip member, so the
+near-identical snapshots of a day are compressed apart (29.11.2026: SIRI SPNV
+19.3 MB -> 0.9 MB, OpenBoards 9.0 MB -> 0.3 MB). `scripts/archive.sh` does that
+for `<prefix>_YYYYMMDD.jsonl.gz` before today and removes a `.gz` only once both
+files decompress to the same bytes. Needs the `zstd` tool; read back with
+`zstd -dc --long=27`, in Python with `zstandard` and `max_window_size=2**27`.
+
+```
+47 6 * * * cd /path/to/transitfeeds-de && scripts/archive.sh /path/to/data/delfi /path/to/data/siri /path/to/data/openboards >> /path/to/data/archive.log 2>&1
+```
 
 ## Findings
 
