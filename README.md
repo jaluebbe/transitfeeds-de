@@ -25,6 +25,7 @@ other regions need their own.
 | `numbers/train_numbers.py` | Train numbers of one day from the timetable, by line, station and departure |
 | `scripts/daily.sh` | Daily run of the above |
 | `scripts/archive.sh` | Repack the logs of finished days as zstd |
+| `scripts/split_events.py` | Split an event log of older versions into daily files |
 
 ## Setup
 
@@ -68,7 +69,7 @@ Logs of finished days (UTC) shrink 20-40x when repacked as one zstd stream with
 a long window: the loggers append each snapshot as its own gzip member, so the
 near-identical snapshots of a day are compressed apart (29.11.2026: SIRI SPNV
 19.3 MB -> 0.9 MB, OpenBoards 9.0 MB -> 0.3 MB). `scripts/archive.sh` does that
-for `<prefix>_YYYYMMDD.jsonl.gz` before today and removes a `.gz` only once both
+for `<prefix>_YYYYMMDD.jsonl.gz` before today (snapshots and the event logs) and removes a `.gz` only once both
 files decompress to the same bytes. Needs the `zstd` tool; read back with
 `zstd -dc --long=27`, in Python with `zstandard` and `max_window_size=2**27`.
 

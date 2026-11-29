@@ -60,3 +60,23 @@ def test_call_fields(monkeypatch):
     _, (j,) = siri.parse(feed())
     assert j["calls"][0] == ["8098549", 0, None, None, 1795428300, 1795428390, None, 0]
     assert j["line"] == "S1" and j["cat"] == "S"
+
+
+def test_events_go_to_a_daily_file_only_when_there_are_any(monkeypatch, tmp_path):
+    import gzip
+    import json
+
+    siri = load("loggers/siri_logger.py", "siri_logger", monkeypatch, {"DATA_DIR": str(tmp_path)})
+    regular = {"id": "1", "date": "2026-11-23", "line": "S1", "dir": "x", "cancel": 0,
+               "extra": 0, "calls": [["a", 1, 0, 0, 0, 0, "1", 0]]}  # fmt: skip
+    extra = {**regular, "id": "2", "extra": 1}
+    seen = {}
+
+    siri.write_events(1795910400, [regular], seen)
+    assert not list(tmp_path.iterdir())
+
+    siri.write_events(1795910400, [regular, extra], seen)
+    siri.write_events(1795910460, [extra], seen)  # unchanged: not repeated
+    path = tmp_path / "siri_events_20261129.jsonl.gz"
+    lines = gzip.open(path, "rt").read().splitlines()
+    assert [json.loads(line)["id"] for line in lines] == ["2"]

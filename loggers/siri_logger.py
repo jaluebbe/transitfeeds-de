@@ -1,7 +1,8 @@
 """Log SIRI ET (estimated timetable) journeys of one feed, filtered by operator, line or category.
 
 Writes one JSON line per feed update to DATA_DIR/siri[_NAME]_YYYYMMDD.jsonl.gz (UTC day)
-and one line per cancelled/extra journey or cancelled call to DATA_DIR/siri[_NAME]_events.jsonl.
+and one line per cancelled/extra journey or cancelled call to
+DATA_DIR/siri[_NAME]_events_YYYYMMDD.jsonl.gz.
 A journey is kept if it matches any of the filters below.
 
 Environment:
@@ -159,21 +160,25 @@ def write_snapshot(ts, journeys):
 
 
 def write_events(ts, journeys, seen):
-    with open(DATA_DIR / f"{PREFIX}_events.jsonl", "a", encoding="utf-8") as f:
-        for j in journeys:
-            cancelled = [c[0] for c in j["calls"] if c[7]]
-            if not (j["cancel"] or j["extra"] or cancelled):
-                continue
-            key = (j["cancel"], j["extra"], len(cancelled))
-            k = (j["date"], j["id"])
-            if seen.get(k) == key:
-                continue
-            seen[k] = key
-            f.write(json.dumps({
-                "ts": ts, "id": j["id"], "date": j["date"], "line": j["line"], "dir": j["dir"],
-                "cancel": j["cancel"], "extra": j["extra"], "cancelled_stops": cancelled,
-                "n_calls": len(j["calls"]),
-            }, separators=(",", ":")) + "\n")
+    lines = []
+    for j in journeys:
+        cancelled = [c[0] for c in j["calls"] if c[7]]
+        if not (j["cancel"] or j["extra"] or cancelled):
+            continue
+        key = (j["cancel"], j["extra"], len(cancelled))
+        k = (j["date"], j["id"])
+        if seen.get(k) == key:
+            continue
+        seen[k] = key
+        lines.append(json.dumps({
+            "ts": ts, "id": j["id"], "date": j["date"], "line": j["line"], "dir": j["dir"],
+            "cancel": j["cancel"], "extra": j["extra"], "cancelled_stops": cancelled,
+            "n_calls": len(j["calls"]),
+        }, separators=(",", ":")))
+    if lines:
+        day = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y%m%d")
+        with gzip.open(DATA_DIR / f"{PREFIX}_events_{day}.jsonl.gz", "at", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
 
 
 def run_once(path, state):
