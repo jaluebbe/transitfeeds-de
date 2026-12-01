@@ -159,10 +159,27 @@ def write_snapshot(ts, journeys):
         f.write(line + "\n")
 
 
+def _station(stop_ref):
+    return ":".join((stop_ref or "").split(":")[:3])
+
+
+def served_elsewhere(call, calls):
+    """A cancelled call with a call at another platform of the same station and
+    a common aimed time (arrival or departure): a platform change, no gap."""
+    times = {call[2], call[4]} - {None}
+    return any(
+        not other[7]
+        and _station(other[0]) == _station(call[0])
+        and times & ({other[2], other[4]} - {None})
+        for other in calls
+        if other is not call
+    )
+
+
 def write_events(ts, journeys, seen):
     lines = []
     for j in journeys:
-        cancelled = [c[0] for c in j["calls"] if c[7]]
+        cancelled = [c[0] for c in j["calls"] if c[7] and not served_elsewhere(c, j["calls"])]
         if not (j["cancel"] or j["extra"] or cancelled):
             continue
         key = (j["cancel"], j["extra"], len(cancelled))

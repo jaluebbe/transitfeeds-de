@@ -112,11 +112,22 @@ def write_snapshot(feed_ts, trips):
         f.write(line + "\n")
 
 
+# A finished trip stays in the feed for some minutes with all remaining
+# stops SKIPPED; that is no cancellation.
+ENDED_AFTER_S = 120
+
+
+def ended(trip, feed_ts) -> bool:
+    """True if the feed is past the trip's last known departure time."""
+    times = [s[3] for s in trip["stops"] if s[3]]
+    return bool(times) and feed_ts > max(times) + ENDED_AFTER_S
+
+
 def write_events(feed_ts, trips, seen):
     lines = []
     for t in trips:
         stops = t["stops"]
-        skipped = [s for s in stops if s[5] == 1]
+        skipped = [] if ended(t, feed_ts) else [s for s in stops if s[5] == 1]
         if t["rel"] == 0 and not skipped:
             continue
         # Log again only when the trip's state changes
