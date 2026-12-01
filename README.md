@@ -90,6 +90,13 @@ files decompress to the same bytes. Needs the `zstd` tool; read back with
 - Some stations have two EVA numbers (main line and S-Bahn, e.g. Hamburg Hbf
   8002549/8098549); OpenStation lists both.
 - SIRI ET feeds change about every 5 minutes, the DELFI GTFS-RT feed about every minute.
+- DELFI GTFS-RT keeps finished trips for some minutes and then marks their
+  remaining stops SKIPPED. The DELFI logger ignores skips seen more than 120 s
+  after a trip's last known departure.
+- On a platform change SIRI ET lists the stop twice: cancelled at the old
+  platform, new at the other one (sometimes with arrival or departure only).
+  The SIRI logger counts such a stop as served when another platform of the
+  station has a common aimed time.
 
 ## Attribution
 

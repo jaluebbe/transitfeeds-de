@@ -80,3 +80,23 @@ def test_events_go_to_a_daily_file_only_when_there_are_any(monkeypatch, tmp_path
     path = tmp_path / "siri_events_20261129.jsonl.gz"
     lines = gzip.open(path, "rt").read().splitlines()
     assert [json.loads(line)["id"] for line in lines] == ["2"]
+
+
+def test_a_platform_change_is_no_cancelled_stop(monkeypatch, tmp_path):
+    import gzip
+    import json
+
+    siri = load("loggers/siri_logger.py", "siri_logger", monkeypatch, {"DATA_DIR": str(tmp_path)})
+    # [stop, recorded, aimed_arr, actual_arr, aimed_dep, actual_dep, platform, cancelled]
+    calls = [
+        ["de:02000:10950:1:1", 0, 100, None, 160, None, "1", 1],
+        ["de:02000:10950:1:2", 0, None, None, 160, None, "2", 0],  # departure only
+        ["de:02000:10951:1:1", 0, 400, None, 460, None, "1", 1],
+    ]
+    journey = {"id": "1", "date": "2026-11-29", "line": "S3", "dir": "x", "cancel": 0,
+               "extra": 0, "calls": calls}  # fmt: skip
+
+    siri.write_events(1795910400, [journey], {})
+
+    line = json.loads(gzip.open(tmp_path / "siri_events_20261129.jsonl.gz", "rt").read())
+    assert line["cancelled_stops"] == ["de:02000:10951:1:1"]
