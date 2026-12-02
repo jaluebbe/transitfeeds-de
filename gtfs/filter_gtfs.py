@@ -61,6 +61,20 @@ class Feed:
             return name in z.namelist()
 
 
+def drop_column(path, column):
+    """Empty `column` in a written file."""
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fields, rows = reader.fieldnames, list(reader)
+    with open(path, "w", newline="", encoding="utf-8") as g:
+        writer = csv.DictWriter(g, fieldnames=fields, quoting=csv.QUOTE_MINIMAL)
+        writer.writeheader()
+        for row in rows:
+            row[column] = ""
+            writer.writerow(row)
+    print(f"{path.name}: {column} emptied, no levels.txt", file=sys.stderr)
+
+
 def filter_file(feed, out_dir, name, keep, collect=None):
     """Copy rows of `name` that satisfy keep(row); collect(row) is called for kept rows."""
     if not feed.has(name):
@@ -136,7 +150,17 @@ def main(argv=None):
             for r in csv.DictReader(f):
                 if r["stop_id"] in stop_ids and r.get("parent_station"):
                     parents.add(r["parent_station"])
-    filter_file(feed, out, "stops.txt", lambda r: r["stop_id"] in stop_ids or r["stop_id"] in parents)
+    levels = set()
+    filter_file(
+        feed, out, "stops.txt",
+        lambda r: r["stop_id"] in stop_ids or r["stop_id"] in parents,
+        lambda r: levels.add(r.get("level_id") or ""),
+    )  # fmt: skip
+    levels.discard("")
+    if levels and feed.has("levels.txt"):
+        filter_file(feed, out, "levels.txt", lambda r: r["level_id"] in levels)
+    elif levels:
+        drop_column(out / "stops.txt", "level_id")  # would reference a missing levels.txt
 
     (out / "route_ids.txt").write_text("\n".join(sorted(routes)) + "\n", encoding="utf-8")
     (out / "stop_ids.txt").write_text("\n".join(sorted(stop_ids)) + "\n", encoding="utf-8")

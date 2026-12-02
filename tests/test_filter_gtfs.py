@@ -59,3 +59,24 @@ def test_region_file(tmp_path):
     region.write_text('{"agencies": ["C"], "lines": [], "line_stop_prefix": ""}')
     filter_gtfs.main([str(src), str(out), "--region", str(region)])
     assert (out / "route_ids.txt").read_text().split() == ["bus"]
+
+
+def _with_levels(src, levels_file):
+    write(src / "stops.txt", [["stop_id", "stop_name", "parent_station", "level_id"],
+                              ["de:02000:1:1:1", "X", "", "2"], ["de:05315:1:1:1", "Y", "", "3"]])  # fmt: skip
+    if levels_file:
+        write(src / "levels.txt", [["level_id", "level_index"], ["2", "-1"], ["3", "0"]])
+
+
+def test_levels_of_kept_stops_are_kept(tmp_path):
+    src, out = feed(tmp_path), tmp_path / "out"
+    _with_levels(src, True)
+    filter_gtfs.main([str(src), str(out), "--agencies", "A"])
+    assert [r["level_id"] for r in csv.DictReader(open(out / "levels.txt"))] == ["2"]
+
+
+def test_level_ids_without_levels_file_are_emptied(tmp_path):
+    src, out = feed(tmp_path), tmp_path / "out"
+    _with_levels(src, False)
+    filter_gtfs.main([str(src), str(out), "--agencies", "A"])
+    assert [r["level_id"] for r in csv.DictReader(open(out / "stops.txt"))] == [""]
