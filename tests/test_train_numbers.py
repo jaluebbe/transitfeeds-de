@@ -70,3 +70,20 @@ def test_prefix_fix_restores_the_leading_digit(tmp_path):
     fixes = {"10833": ["06", "26"]}
     result = tn.train_numbers(feed, date(2026, 11, 23), {"10833"}, None, fixes)
     assert result["trips"] == {"e": "268157"}
+
+
+def test_newest_feed_that_covers_the_day_is_used(tmp_path):
+    old, _ = make_feed(tmp_path)
+    new = tmp_path / "new"
+    new.mkdir()
+    for name in ("routes.txt", "trips.txt", "stop_times.txt", "calendar_dates.txt"):
+        (new / name).write_text((old.src / name).read_text())
+    write(new / "calendar.txt", [
+        ["service_id", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+         "start_date", "end_date"],
+        ["mo", "1", "0", "0", "0", "0", "0", "0", "20261214", "20270331"],
+    ])  # fmt: skip
+
+    assert tn.serving_feed([old.src, new], date(2026, 12, 14)) == new
+    assert tn.serving_feed([old.src, new], date(2026, 12, 7)) == old.src
+    assert tn.serving_feed([old.src, new], date(2027, 6, 7)) is None

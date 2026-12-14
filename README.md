@@ -53,6 +53,10 @@ table comes from OpenStation, occasionally (57 of the 7,500 requests per day):
 python stations/openstation_netex.py /path/to/openstation
 ```
 
+The train numbers of a day come from the newest timetable that runs services
+on it: around a timetable change the newest export may start only later (the
+DELFI exports up to 07.12.2026 ended on 12.12., the next one arrived on 13.12.).
+
 Output: `gtfs/<region>_gtfs_YYYYMMDD.zip`, `gtfs/current/` (stop and route IDs
 of the newest timetable), `gtfs/stations_<region>.csv` and
 `numbers/train_numbers_YYYYMMDD.json` below `DATA`.

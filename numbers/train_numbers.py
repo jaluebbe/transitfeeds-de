@@ -1,7 +1,10 @@
 """Train numbers of one service day from a (filtered) GTFS feed.
 
 Usage:
-  python numbers/train_numbers.py GTFS_DIR_OR_ZIP --region regions/hamburg.json --date 2026-11-23 [--out data/numbers]
+  python numbers/train_numbers.py GTFS_DIR_OR_ZIP [...] --region regions/hamburg.json --date 2026-11-23 [--out data/numbers]
+
+With several feeds (oldest first) the newest one that runs services on the
+date is used: around a timetable change the newest export may not cover it.
 
 For the region's "train_number_agencies" (rail route types only), trip_short_name
 is the train number (011546 = 11546). "train_number_prefix_fix" repairs agencies
@@ -62,6 +65,14 @@ def active_services(feed: Feed, day: date) -> set:
         if c["date"] == d:
             (active.add if c["exception_type"] == "1" else active.discard)(c["service_id"])
     return active
+
+
+def serving_feed(sources: list[Path], day: date) -> Path | None:
+    """The newest feed (last in `sources`) with services on `day`."""
+    for src in reversed(sources):
+        if active_services(Feed(src), day):
+            return src
+    return None
 
 
 def station_of(stop_id: str, aliases: dict | None = None) -> str:
@@ -132,7 +143,7 @@ def train_numbers(
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("src", type=Path)
+    ap.add_argument("src", type=Path, nargs="+", help="feeds, oldest first")
     ap.add_argument("--region", type=Path, required=True)
     ap.add_argument("--date", type=date.fromisoformat, default=date.today())
     ap.add_argument("--out", type=Path, default=Path("data/numbers"))
@@ -144,7 +155,12 @@ def main(argv=None):
         sys.exit("region has no train_number_agencies")
     aliases = eva_aliases(a.stations) if a.stations else None
     fixes = region.get("train_number_prefix_fix")
-    result = train_numbers(Feed(a.src), a.date, agencies, aliases, fixes)
+    src = serving_feed(a.src, a.date)
+    if src is None:
+        sys.exit(f"no feed runs services on {a.date}")
+    if len(a.src) > 1:
+        print(f"{a.date}: {src.name}")
+    result = train_numbers(Feed(src), a.date, agencies, aliases, fixes)
     a.out.mkdir(parents=True, exist_ok=True)
     target = a.out / f"train_numbers_{a.date:%Y%m%d}.json"
     tmp = target.with_suffix(".tmp")

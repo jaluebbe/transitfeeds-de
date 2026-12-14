@@ -48,7 +48,9 @@ if [ -n "${STATIONS_CSV:-}" ] && [ -f "$STATIONS_CSV" ]; then
     stations_args=(--stations "$gtfs/stations_${name}.csv")
 fi
 
+# per day the newest timetable that covers it (none may around a timetable change)
+mapfile -t zips < <(ls -1 "$gtfs"/"${name}"_gtfs_*.zip)
 for day in "$(date +%F)" "$(date -d tomorrow +%F)"; do
-    python3 numbers/train_numbers.py "$zip" --region "$REGION" --date "$day" \
-        --out "$DATA/numbers" "${stations_args[@]}"
+    python3 numbers/train_numbers.py "${zips[@]}" --region "$REGION" --date "$day" \
+        --out "$DATA/numbers" "${stations_args[@]}" || echo "no train numbers for $day"
 done
