@@ -123,11 +123,25 @@ def ended(trip, feed_ts) -> bool:
     return bool(times) and feed_ts > max(times) + ENDED_AFTER_S
 
 
+def _station(stop_id):
+    return ":".join((stop_id or "").split(":")[:3])
+
+
+def moved(stop, stops) -> bool:
+    """A skipped stop served under the same sequence number or at another
+    platform of its station (platform change, e.g. Barmbek): no gap."""
+    return any(
+        other[5] != 1 and (other[0] == stop[0] or _station(other[1]) == _station(stop[1]))
+        for other in stops
+        if other is not stop
+    )
+
+
 def write_events(feed_ts, trips, seen):
     lines = []
     for t in trips:
         stops = t["stops"]
-        skipped = [] if ended(t, feed_ts) else [s for s in stops if s[5] == 1]
+        skipped = [] if ended(t, feed_ts) else [s for s in stops if s[5] == 1 and not moved(s, stops)]
         if t["rel"] == 0 and not skipped:
             continue
         # Log again only when the trip's state changes
