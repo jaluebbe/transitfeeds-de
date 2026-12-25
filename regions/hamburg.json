@@ -55,5 +55,28 @@
       "06",
       "26"
     ]
+  },
+  "tracks": {
+    "bbox": [
+      53.48,
+      9.85,
+      53.75,
+      10.32
+    ],
+    "railway": "subway",
+    "extra_pairs": [
+      [
+        "Master:84903",
+        "Gleis 2",
+        "Master:84902",
+        "Gleis 1"
+      ],
+      [
+        "Master:84903",
+        "Gleis 2",
+        "Master:84902",
+        "Gleis 2"
+      ]
+    ]
   }
 }

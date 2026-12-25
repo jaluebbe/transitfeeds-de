@@ -7,3 +7,4 @@ data/
 *.pb
 *.jsonl
 *.jsonl.gz
+tracks_work/
