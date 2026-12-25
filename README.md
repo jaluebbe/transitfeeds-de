@@ -26,6 +26,7 @@ other regions need their own.
 | `scripts/daily.sh` | Daily run of the above |
 | `scripts/archive.sh` | Repack the logs of finished days as zstd |
 | `scripts/split_events.py` | Split an event log of older versions into daily files |
+| `tracks/build.sh` | Track geometry per platform pair from OSM (pfaedle), see below |
 
 ## Setup
 
@@ -81,6 +82,48 @@ files decompress to the same bytes. Needs the `zstd` tool; read back with
 47 6 * * * cd /path/to/transitfeeds-de && scripts/archive.sh /path/to/data/delfi /path/to/data/siri /path/to/data/openboards >> /path/to/data/archive.log 2>&1
 ```
 
+## Tracks per platform pair
+
+`tracks/build.sh` draws a track for each pair of platforms trains were seen
+running between, along the OSM tracks, with pfaedle (Docker). Input is a JSON
+file of observed pairs (`OBSERVED`):
+
+```json
+{"segment_tracks": [{"from_station_id": "Master:84903", "from_platform": "Gleis 2",
+                     "to_station_id": "Master:84902", "to_platform": "Gleis 1", "track": [[lon, lat], ...]}],
+ "platforms": [{"station_id": "Master:84903", "name": "Gleis 2", "lon": 9.97, "lat": 53.57, "last_seen_at": "..."}],
+ "segments": [{"from_station_id": "Master:84903", "to_station_id": "Master:84902", "lines": ["U3"]}]}
+```
+
+Steps, each a script under `tracks/` (needs `shapely` and `requests`,
+`pip install -r tracks/requirements.txt`):
+
+1. `fetch_osm.py`: tracks of the region (`tracks.bbox`, `tracks.railway` in the
+   region file) and the platforms along them from Overpass, trying several servers.
+2. `assign_platforms.py`: puts each observed platform on an OSM track. Tracks
+   along an OSM platform (`railway=platform`) are the candidates; the observed
+   tracks decide which platform is on which, a matching `railway:track_ref`
+   helps. The stop point is the platform centre on that track. Without an OSM
+   platform, the track most observed tracks run on is taken.
+3. `pfaedle_input.py`: one GTFS trip per pair, stops on their tracks, and the OSM
+   tracks without station names and stop tags, so pfaedle snaps each stop to the
+   track under it. `tracks.extra_pairs` adds pairs never observed (special routes,
+   e.g. the Moorkamp curve Schlump Gl. 2 -> Christuskirche).
+4. pfaedle, with snapping limited to 3 m (the default 100 m picks neighbouring tracks).
+5. `export.py`: checks each shape (end more than 2.5 m from the stop, reversal,
+   detour, nothing drawn) and writes the result. A result with more issues than
+   the previous file is not written unless `FORCE=1`.
+
+```
+OBSERVED=/path/to/observed.json WORK=/path/to/tracks_work tracks/build.sh
+```
+
+Output `tracks.json`: `osm_base`, `generated_at`, `attribution`, `platforms`
+(station, platform, stop point, OSM way), `tracks` (one per platform pair:
+stations, platforms, `lines`, `special`, `length_m`, `coordinates` as
+`[lon, lat]`) and `issues`. The geometry is OpenStreetMap data (ODbL): maps
+using it must credit "© OpenStreetMap contributors".
+
 ## Findings
 
 - DELFI GTFS-RT trip IDs match the static DELFI export of the same week.
@@ -105,7 +148,8 @@ files decompress to the same bytes. Needs the `zstd` tool; read back with
 ## Attribution
 
 Timetable and real-time data: DELFI e.V. (via Mobilithek). Station data and
-departures: Deutsche Bahn (DB API Marketplace). Check the licence of each data
+departures: Deutsche Bahn (DB API Marketplace). Track geometry: © OpenStreetMap
+contributors (ODbL). Check the licence of each data
 set before publishing derived data.
 
 ## License

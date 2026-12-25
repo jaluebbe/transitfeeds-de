@@ -1,0 +1,230 @@
+"""Place each observed platform (station + platform name) on an OSM track.
+
+Usage:
+  python tracks/assign_platforms.py OSM_JSON OBSERVED_JSON OUT_JSON [--railway subway]
+
+Primary rule: tracks running along an OSM platform (railway=platform) near the station
+are the candidates; each observed platform gets the candidate its observed tracks run
+closest to (one platform per track, best total), a matching railway:track_ref helps.
+The stop point is the platform centre projected onto that track.
+Fallback (no OSM platform, or observed tracks far off): the OSM track most observed
+tracks run on next to the observed platform coordinate.
+"""
+
+import argparse
+import collections
+import itertools
+import json
+import math
+from pathlib import Path
+
+from geo import OsmExtract, load_observed
+from shapely.geometry import LineString, Point, Polygon
+from shapely.strtree import STRtree
+
+STATION_RADIUS_M = 300.0
+ALONG_PLATFORM_M = 7.0
+MIN_ALONG_M = 20.0
+GTI_WINDOW_M = 120.0
+NO_GTI_COST = 50.0
+TRACK_REF_BONUS = 1.5
+FALLBACK_DIST_M = 5.0
+ON_TRACK_M = 3.0
+NEAR_PLATFORM_M = 30.0
+
+
+def lateral(p, line):
+    """Distance of p to the infinite line through the nearest segment of line."""
+    c = list(line.coords)
+    _, a, b = min((LineString([a, b]).distance(p), a, b) for a, b in itertools.pairwise(c))
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    return abs((p.x - a[0]) * dy - (p.y - a[1]) * dx) / (math.hypot(dx, dy) or 1)
+
+
+def chains(osm, tracks, railway):
+    """Index of the physical track each way belongs to: ways joined end to end
+    without a switch or a third way at the joint."""
+    use = collections.Counter(n for w in osm.tracks(railway) for n in set(w["nodes"]))
+    parent = list(range(len(tracks)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    by_end = collections.defaultdict(list)
+    for i, w in enumerate(tracks):
+        for n in (w["nodes"][0], w["nodes"][-1]):
+            by_end[n].append(i)
+    for n, idx in by_end.items():
+        switch = osm.nodes[n].get("tags", {}).get("railway") == "switch"
+        if len(idx) == 2 and use[n] == 2 and not switch:
+            parent[find(idx[0])] = find(idx[1])
+    return [find(i) for i in range(len(tracks))]
+
+
+class Assigner:
+    def __init__(self, osm: OsmExtract, observed: dict, railway: str):
+        self.osm, self.proj = osm, osm.proj
+        all_tracks = osm.tracks(railway)
+        self.tracks = [w for w in all_tracks if w.get("tags", {}).get("service") in (None, "siding")]
+        self.lines = [osm.line(w) for w in self.tracks]
+        self.tree = STRtree(self.lines)
+        self.chain = chains(osm, self.tracks, railway)
+        self.fallback_tracks = [w for w in all_tracks if w.get("tags", {}).get("service") != "yard"]
+        self.fallback_lines = [osm.line(w) for w in self.fallback_tracks]
+        self.fallback_tree = STRtree(self.fallback_lines)
+        self.platform_geoms = []
+        for w in osm.ways:
+            if w.get("tags", {}).get("railway") == "platform" and len(w["nodes"]) >= 3:
+                pts = [self.proj.xy(lon, lat) for lon, lat in osm.coords(w)]
+                closed = w["nodes"][0] == w["nodes"][-1] and len(pts) >= 4
+                self.platform_geoms.append(Polygon(pts) if closed else LineString(pts))
+        self.platforms = collections.defaultdict(dict)
+        for p in observed["platforms"]:
+            if p.get("lon") is not None:
+                self.platforms[p["station_id"]][p["name"]] = Point(self.proj.xy(p["lon"], p["lat"]))
+        self.observed = collections.defaultdict(list)
+        for r in observed["segment_tracks"]:
+            t = r["track"]
+            if len(t) < 6:
+                continue
+            line = self.proj.line(t[1:-1])
+            for station, platform in (
+                (r["from_station_id"], r["from_platform"]),
+                (r["to_station_id"], r["to_platform"]),
+            ):
+                if platform:
+                    self.observed[(station, platform)].append(line)
+
+    def candidates(self, station):
+        """Track index -> stop point, for one track per physical track along a platform near the station."""
+        pts = list(self.platforms[station].values())
+        centre = Point(sum(p.x for p in pts) / len(pts), sum(p.y for p in pts) / len(pts))
+        best = {}
+        for geom in self.platform_geoms:
+            if geom.distance(centre) > STATION_RADIUS_M:
+                continue
+            zone = geom.buffer(ALONG_PLATFORM_M)
+            for i in self.tree.query(zone):
+                along = self.lines[i].intersection(zone).length
+                if along < MIN_ALONG_M:
+                    continue
+                stop = self.lines[i].interpolate(self.lines[i].project(geom.centroid))
+                key = self.chain[i]
+                if key not in best or along > best[key][1]:
+                    best[key] = (i, along, stop)
+        return {i: stop for i, _, stop in best.values()}
+
+    def observed_cost(self, station, platform, i, stop):
+        """Median over observed tracks of their mean lateral offset to track i near the stop."""
+        vals = []
+        for line in self.observed.get((station, platform), []):
+            near = [Point(c) for c in line.coords if Point(c).distance(stop) < GTI_WINDOW_M]
+            if near:
+                vals.append(sum(lateral(q, self.lines[i]) for q in near) / len(near))
+        return sorted(vals)[len(vals) // 2] if vals else None
+
+    def by_platforms(self, station):
+        names = sorted(self.platforms[station])
+        cand = self.candidates(station)
+        if not cand:
+            return {}
+        cost, dist = {}, {}
+        for pl in names:
+            for i, stop in cand.items():
+                d = self.observed_cost(station, pl, i, stop)
+                ref = self.tracks[i].get("tags", {}).get("railway:track_ref")
+                bonus = TRACK_REF_BONUS if ref and ref == pl.replace("Gleis ", "") else 0.0
+                dist[(pl, i)] = d
+                cost[(pl, i)] = (NO_GTI_COST if d is None else d) - bonus
+        k = min(len(names), len(cand))
+        best = None
+        for subset in itertools.combinations(names, k):
+            for perm in itertools.permutations(cand, k):
+                total = sum(cost[(pl, i)] for pl, i in zip(subset, perm))
+                if best is None or total < best[0]:
+                    best = (total, dict(zip(subset, perm)))
+        return {pl: (i, cand[i], dist[(pl, i)]) for pl, i in best[1].items()}
+
+    def votes(self, station, platform):
+        """Fallback track index -> number of observed tracks running on it at the platform."""
+        pf = self.platforms[station][platform]
+        out = collections.Counter()
+        for line in self.observed.get((station, platform), []):
+            p = line.interpolate(line.project(pf))
+            if p.distance(pf) > NEAR_PLATFORM_M:
+                continue
+            near = [(self.fallback_lines[i].distance(p), i) for i in self.fallback_tree.query(p.buffer(ON_TRACK_M))]
+            if near and min(near)[0] <= ON_TRACK_M:
+                out[min(near)[1]] += 1
+        return out
+
+    def by_votes(self, station):
+        """Fallback for all platforms of a station; a platform whose favourite is
+        more clearly another platform's takes its second choice."""
+        votes = {pl: self.votes(station, pl) for pl in self.platforms[station]}
+        out = {}
+        for pl, v in votes.items():
+            if not v:
+                continue
+            ranked = v.most_common()
+            i, n = ranked[0]
+            share = n / sum(v.values())
+            stronger = any(
+                o != pl and ov and ov.most_common(1)[0][0] == i and ov.most_common(1)[0][1] / sum(ov.values()) > share
+                for o, ov in votes.items()
+            )
+            if stronger and len(ranked) > 1:
+                i = ranked[1][0]
+            line = self.fallback_lines[i]
+            out[pl] = (i, line.interpolate(line.project(self.platforms[station][pl])))
+        return out
+
+    def run(self):
+        result = []
+        for station in sorted(self.platforms):
+            primary = self.by_platforms(station)
+            fallback = None
+            for pl in sorted(self.platforms[station]):
+                row = {"station_id": station, "platform": pl, "way": None}
+                hit = primary.get(pl)
+                if hit and (hit[2] is None or hit[2] <= FALLBACK_DIST_M):
+                    i, stop, d = hit
+                    way, method = self.tracks[i], "platform"
+                else:
+                    fallback = fallback if fallback is not None else self.by_votes(station)
+                    if pl not in fallback:
+                        result.append(row)
+                        continue
+                    i, stop = fallback[pl]
+                    way, method, d = self.fallback_tracks[i], "observed", None
+                lon, lat = self.proj.lonlat(stop.x, stop.y)
+                row.update(
+                    way=way["id"],
+                    method=method,
+                    track_ref=way.get("tags", {}).get("railway:track_ref"),
+                    observed_offset_m=None if d is None else round(d, 1),
+                    lon=round(lon, 7),
+                    lat=round(lat, 7),
+                )
+                result.append(row)
+        return result
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("osm", type=Path)
+    ap.add_argument("observed", type=Path)
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--railway", default="subway")
+    a = ap.parse_args(argv)
+    result = Assigner(OsmExtract(a.osm), load_observed(a.observed), a.railway).run()
+    a.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    placed = collections.Counter(r.get("method") for r in result)
+    print(f"{placed['platform']} on OSM platforms, {placed['observed']} by observed tracks, {placed[None]} unplaced")
+
+
+if __name__ == "__main__":
+    main()
