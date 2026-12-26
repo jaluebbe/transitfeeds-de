@@ -3,12 +3,15 @@
 Usage:
   python tracks/assign_platforms.py OSM_JSON OBSERVED_JSON OUT_JSON [--railway subway]
 
-Primary rule: tracks running along an OSM platform (railway=platform) near the station
-are the candidates; each observed platform gets the candidate its observed tracks run
-closest to (one platform per track, best total), a matching railway:track_ref helps.
-The stop point is the platform centre projected onto that track.
+Stations whose equally named platforms share their coordinates (one station under two
+IDs) are placed together. Primary rule: tracks running along an OSM platform
+(railway=platform) are the candidates, per physical track the platform nearest to the
+station; each observed platform gets the candidate its observed tracks run closest to
+(one platform per track, best total), a matching railway:track_ref helps. The stop
+point is the platform centre projected onto that track.
 Fallback (no OSM platform, or observed tracks far off): the OSM track most observed
-tracks run on next to the observed platform coordinate.
+tracks run on next to the observed platform coordinate; if that track runs along a
+platform of the station, its stop point is the platform centre as well.
 """
 
 import argparse
@@ -19,10 +22,11 @@ import math
 from pathlib import Path
 
 from geo import OsmExtract, load_observed
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, MultiLineString, Point, Polygon
+from shapely.ops import linemerge
 from shapely.strtree import STRtree
 
-STATION_RADIUS_M = 300.0
+STATION_RADIUS_M = 150.0
 ALONG_PLATFORM_M = 7.0
 MIN_ALONG_M = 20.0
 GTI_WINDOW_M = 120.0
@@ -31,6 +35,7 @@ TRACK_REF_BONUS = 1.5
 FALLBACK_DIST_M = 5.0
 ON_TRACK_M = 3.0
 NEAR_PLATFORM_M = 30.0
+SAME_PLACE_M = 2.0
 
 
 def lateral(p, line):
@@ -64,6 +69,34 @@ def chains(osm, tracks, railway):
     return [find(i) for i in range(len(tracks))]
 
 
+PLATFORM_MODES = ("subway", "train", "light_rail", "tram")
+
+
+def serves(tags, railway):
+    """False for a platform tagged for other modes only (e.g. a main line platform
+    above an underground station)."""
+    modes = [m for m in PLATFORM_MODES if tags.get(m) == "yes"]
+    return not modes or railway in modes
+
+
+def station_groups(platforms):
+    """Station -> representative; stations whose shared platform names all lie at the
+    same place (within SAME_PLACE_M) are one station."""
+    stations = sorted(platforms)
+    parent = {s: s for s in stations}
+
+    def find(s):
+        while parent[s] != s:
+            s = parent[s]
+        return s
+
+    for a, b in itertools.combinations(stations, 2):
+        shared = set(platforms[a]) & set(platforms[b])
+        if shared and all(platforms[a][n].distance(platforms[b][n]) <= SAME_PLACE_M for n in shared):
+            parent[find(b)] = find(a)
+    return {s: find(s) for s in stations}
+
+
 class Assigner:
     def __init__(self, osm: OsmExtract, observed: dict, railway: str):
         self.osm, self.proj = osm, osm.proj
@@ -77,14 +110,27 @@ class Assigner:
         self.fallback_tree = STRtree(self.fallback_lines)
         self.platform_geoms = []
         for w in osm.ways:
-            if w.get("tags", {}).get("railway") == "platform" and len(w["nodes"]) >= 3:
+            tags = w.get("tags", {})
+            if tags.get("railway") == "platform" and len(w["nodes"]) >= 3 and serves(tags, railway):
                 pts = [self.proj.xy(lon, lat) for lon, lat in osm.coords(w)]
                 closed = w["nodes"][0] == w["nodes"][-1] and len(pts) >= 4
                 self.platform_geoms.append(Polygon(pts) if closed else LineString(pts))
-        self.platforms = collections.defaultdict(dict)
+        self.chain_ways = collections.defaultdict(list)
+        for i, c in enumerate(self.chain):
+            self.chain_ways[c].append(i)
+        self._chain_geom = {}
+        own = collections.defaultdict(dict)
         for p in observed["platforms"]:
             if p.get("lon") is not None:
-                self.platforms[p["station_id"]][p["name"]] = Point(self.proj.xy(p["lon"], p["lat"]))
+                own[p["station_id"]][p["name"]] = Point(self.proj.xy(p["lon"], p["lat"]))
+        self.group = station_groups(own)
+        self.members = collections.defaultdict(list)
+        self.platforms = collections.defaultdict(dict)
+        for station, pts in sorted(own.items()):
+            g = self.group[station]
+            self.members[g].append((station, sorted(pts)))
+            for name, pt in pts.items():
+                self.platforms[g].setdefault(name, pt)
         self.observed = collections.defaultdict(list)
         for r in observed["segment_tracks"]:
             t = r["track"]
@@ -96,26 +142,45 @@ class Assigner:
                 (r["to_station_id"], r["to_platform"]),
             ):
                 if platform:
-                    self.observed[(station, platform)].append(line)
+                    self.observed[(self.group.get(station, station), platform)].append(line)
+
+    def chain_geom(self, c):
+        """The physical track as one line (or its pieces)."""
+        if c not in self._chain_geom:
+            merged = linemerge(MultiLineString([self.lines[i] for i in self.chain_ways[c]]))
+            self._chain_geom[c] = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
+        return self._chain_geom[c]
+
+    def on_chain(self, c, point):
+        """(way index, stop point): point projected onto the physical track c."""
+        part = min(self.chain_geom(c), key=lambda g: g.distance(point))
+        stop = part.interpolate(part.project(point))
+        i = min(self.chain_ways[c], key=lambda j: self.lines[j].distance(stop))
+        return i, stop
 
     def candidates(self, station):
-        """Track index -> stop point, for one track per physical track along a platform near the station."""
+        """Track index -> stop point, for one track per physical track along a platform;
+        of several platforms along it (e.g. a main line platform above) the one nearest
+        to the station."""
         pts = list(self.platforms[station].values())
         centre = Point(sum(p.x for p in pts) / len(pts), sum(p.y for p in pts) / len(pts))
         best = {}
         for geom in self.platform_geoms:
-            if geom.distance(centre) > STATION_RADIUS_M:
+            dist = geom.distance(centre)
+            if dist > STATION_RADIUS_M:
                 continue
             zone = geom.buffer(ALONG_PLATFORM_M)
             for i in self.tree.query(zone):
-                along = self.lines[i].intersection(zone).length
-                if along < MIN_ALONG_M:
+                if self.lines[i].intersection(zone).length < MIN_ALONG_M:
                     continue
-                stop = self.lines[i].interpolate(self.lines[i].project(geom.centroid))
                 key = self.chain[i]
-                if key not in best or along > best[key][1]:
-                    best[key] = (i, along, stop)
-        return {i: stop for i, _, stop in best.values()}
+                if key not in best or dist < best[key][0]:
+                    best[key] = (dist, geom)
+        out = {}
+        for key, (_, geom) in best.items():
+            i, stop = self.on_chain(key, geom.centroid)
+            out[i] = stop
+        return out
 
     def observed_cost(self, station, platform, i, stop):
         """Median over observed tracks of their mean lateral offset to track i near the stop."""
@@ -182,34 +247,49 @@ class Assigner:
             out[pl] = (i, line.interpolate(line.project(self.platforms[station][pl])))
         return out
 
+    def place(self, group):
+        """Platform name -> row fields (way, method, stop point) or None."""
+        primary = self.by_platforms(group)
+        cand_by_chain = {self.chain[i]: (i, stop) for i, stop in self.candidates(group).items()}
+        index = {w["id"]: j for j, w in enumerate(self.tracks)}
+        fallback, out = None, {}
+        for pl in sorted(self.platforms[group]):
+            hit = primary.get(pl)
+            # observed tracks that do not reach the candidate do not confirm it
+            unconfirmed = hit and hit[2] is None and self.observed.get((group, pl))
+            if hit and not unconfirmed and (hit[2] is None or hit[2] <= FALLBACK_DIST_M):
+                i, stop, d = hit
+                way, method = self.tracks[i], "platform"
+            else:
+                fallback = fallback if fallback is not None else self.by_votes(group)
+                if pl not in fallback:
+                    out[pl] = None
+                    continue
+                i, stop = fallback[pl]
+                way, method, d = self.fallback_tracks[i], "observed", None
+                # same stop point rule as the other platforms of the station
+                j = index.get(way["id"])
+                if j is not None and self.chain[j] in cand_by_chain:
+                    k, stop = cand_by_chain[self.chain[j]]
+                    way = self.tracks[k]
+            lon, lat = self.proj.lonlat(stop.x, stop.y)
+            out[pl] = {
+                "way": way["id"],
+                "method": method,
+                "track_ref": way.get("tags", {}).get("railway:track_ref"),
+                "observed_offset_m": None if d is None else round(d, 1),
+                "lon": round(lon, 7),
+                "lat": round(lat, 7),
+            }
+        return out
+
     def run(self):
         result = []
-        for station in sorted(self.platforms):
-            primary = self.by_platforms(station)
-            fallback = None
-            for pl in sorted(self.platforms[station]):
-                row = {"station_id": station, "platform": pl, "way": None}
-                hit = primary.get(pl)
-                if hit and (hit[2] is None or hit[2] <= FALLBACK_DIST_M):
-                    i, stop, d = hit
-                    way, method = self.tracks[i], "platform"
-                else:
-                    fallback = fallback if fallback is not None else self.by_votes(station)
-                    if pl not in fallback:
-                        result.append(row)
-                        continue
-                    i, stop = fallback[pl]
-                    way, method, d = self.fallback_tracks[i], "observed", None
-                lon, lat = self.proj.lonlat(stop.x, stop.y)
-                row.update(
-                    way=way["id"],
-                    method=method,
-                    track_ref=way.get("tags", {}).get("railway:track_ref"),
-                    observed_offset_m=None if d is None else round(d, 1),
-                    lon=round(lon, 7),
-                    lat=round(lat, 7),
-                )
-                result.append(row)
+        for group in sorted(self.members):
+            placed = self.place(group)
+            for station, names in self.members[group]:
+                for pl in names:
+                    result.append({"station_id": station, "platform": pl, "way": None, **(placed.get(pl) or {})})
         return result
 
 

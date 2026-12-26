@@ -6,14 +6,17 @@ Usage:
 
 Output: {"osm_base", "generated_at", "attribution", "platforms": [...], "tracks": [...],
 "issues": [...]}; one track per platform pair, coordinates [lon, lat]. Issues: shape
-ends away from the stop, reversals, detours, pairs pfaedle drew nothing for. The observed
-tracks are not compared: their geometry is what this build replaces. With --previous, a result with more issues than the
+ends away from the stop, reversals, detours, pairs pfaedle drew nothing for, observed
+pairs with a platform not placed on OSM, and platforms of a station placed much further
+apart than observed (platform_spread). The observed tracks are not compared: their
+geometry is what this build replaces. With --previous, a result with more issues than the
 previous file is not written (exit code 2) unless --force is given.
 """
 
 import argparse
 import collections
 import csv
+import itertools
 import json
 import math
 import sys
@@ -26,6 +29,7 @@ END_OFFSET_M = 2.5
 REVERSAL_DEG = 120.0
 DETOUR_FACTOR = 2.5
 DETOUR_SLACK_M = 500.0
+SPREAD_M = 40.0
 ATTRIBUTION = "© OpenStreetMap contributors (ODbL)"
 
 
@@ -60,6 +64,33 @@ def check(trip, coords, stops, proj):
     return issues
 
 
+def spread_issues(assign, observed, proj):
+    """Platforms of a station placed SPREAD_M further apart than their observed points."""
+    seen = {
+        (p["station_id"], p["name"]): proj.xy(p["lon"], p["lat"])
+        for p in observed["platforms"]
+        if p.get("lon") is not None
+    }
+    by_station = collections.defaultdict(list)
+    for r in assign:
+        if r["way"] and (r["station_id"], r["platform"]) in seen:
+            by_station[r["station_id"]].append(r)
+    issues = []
+    for station, rows in sorted(by_station.items()):
+        for a, b in itertools.combinations(sorted(rows, key=lambda r: r["platform"]), 2):
+            placed = math.dist(proj.xy(a["lon"], a["lat"]), proj.xy(b["lon"], b["lat"]))
+            gap = placed - math.dist(seen[(station, a["platform"])], seen[(station, b["platform"])])
+            if gap > SPREAD_M:
+                issues.append(
+                    {
+                        "trip": f"{station} {a['platform']}/{b['platform']}",
+                        "kind": "platform_spread",
+                        "value": round(gap),
+                    }
+                )
+    return issues
+
+
 def build(shapes, osm, observed, assign, extra_pairs):
     proj = osm.proj
     stops = {stop_id(r["station_id"], r["platform"]): r for r in assign if r["way"]}
@@ -79,6 +110,8 @@ def build(shapes, osm, observed, assign, extra_pairs):
     for a_st, a_pl, b_st, b_pl in pairs:
         sa, sb = stop_id(a_st, a_pl), stop_id(b_st, b_pl)
         if sa not in stops or sb not in stops:
+            if a_pl and b_pl:
+                issues.append({"trip": f"{sa}__{sb}", "kind": "unplaced"})
             continue
         trip = f"{sa}__{sb}"
         coords = shapes.get(trip)
@@ -99,6 +132,7 @@ def build(shapes, osm, observed, assign, extra_pairs):
                 "coordinates": [[round(lon, 6), round(lat, 6)] for lon, lat in coords],
             }
         )
+    issues += spread_issues(assign, observed, proj)
     platforms = [
         {k: r[k] for k in ("station_id", "platform", "lon", "lat", "way", "track_ref")} for r in assign if r["way"]
     ]
