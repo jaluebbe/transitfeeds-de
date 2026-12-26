@@ -12,6 +12,8 @@ Environment:
   ROUTE_PREFIXES   comma-separated route_id prefixes to keep, e.g. de:hvv:U,de:hvv:S (default none)
   ROUTE_IDS        optional file with one route_id per line (default DATA_DIR/route_ids.txt),
                    e.g. from gtfs/filter_gtfs.py; these routes are kept as well
+  STOP_PREFIXES    comma-separated stop_id prefixes, e.g. de:06412 (Frankfurt am Main); trips
+                   with a remaining stop matching one of them are kept as well
 
 Use --file FEED.pb --once to parse a saved feed instead of downloading.
 """
@@ -36,6 +38,7 @@ CERT = (
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 INTERVAL = int(os.environ.get("INTERVAL", "30"))
 ROUTE_PREFIXES = tuple(p.strip() for p in os.environ.get("ROUTE_PREFIXES", "").split(",") if p.strip())
+STOP_PREFIXES = tuple(p.strip() for p in os.environ.get("STOP_PREFIXES", "").split(",") if p.strip())
 ROUTE_IDS_FILE = Path(os.environ.get("ROUTE_IDS", str(DATA_DIR / "route_ids.txt")))
 
 log = logging.getLogger("delfi_logger")
@@ -92,7 +95,9 @@ def load_route_ids():
 
 def is_wanted(tu, route_ids):
     route = tu.trip.route_id
-    return route.startswith(ROUTE_PREFIXES) or route in route_ids
+    if route.startswith(ROUTE_PREFIXES) or route in route_ids:
+        return True
+    return bool(STOP_PREFIXES) and any(u.stop_id.startswith(STOP_PREFIXES) for u in tu.stop_time_update)
 
 
 def extract(feed, route_ids):
@@ -189,8 +194,8 @@ def main():
     if not args.file and not URL:
         raise SystemExit("DELFI_URL must be set")
     state = {"last_ts": None, "seen": {}, "route_ids": load_route_ids()}
-    if not ROUTE_PREFIXES and not state["route_ids"]:
-        log.warning("no ROUTE_PREFIXES and no route ids: nothing will be kept")
+    if not ROUTE_PREFIXES and not STOP_PREFIXES and not state["route_ids"]:
+        log.warning("no ROUTE_PREFIXES, STOP_PREFIXES or route ids: nothing will be kept")
     failures = 0
     while not stop_requested:
         started = time.monotonic()
