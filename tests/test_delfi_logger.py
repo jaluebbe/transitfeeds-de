@@ -39,3 +39,19 @@ def test_a_stop_moved_to_another_platform_is_no_skip(monkeypatch, tmp_path):
 
     lines = gzip.open(tmp_path / "events_20261130.jsonl.gz", "rt").read().splitlines()
     assert json.loads(lines[0])["skipped"] == [[3, "de:02000:70954:1:1"]]
+
+
+def test_stop_prefixes_keep_trips_of_other_routes(monkeypatch, tmp_path):
+    env = {"DATA_DIR": str(tmp_path), "ROUTE_PREFIXES": "de:hvv:U", "STOP_PREFIXES": "de:06412"}
+    delfi = load("loggers/delfi_logger.py", "delfi_logger", monkeypatch, env)
+    from google.transit import gtfs_realtime_pb2
+
+    feed = gtfs_realtime_pb2.FeedMessage()
+    for i, (route, stops) in enumerate(
+        [("de:hvv:U1:_1", ["de:02000:63900:1:1"]), ("x:ICE", ["de:03404:1:1", "de:06412:7010:1"]), ("x:RE", ["de:03404:2"])]
+    ):
+        tu = feed.entity.add(id=str(i)).trip_update
+        tu.trip.route_id = route
+        for n, stop in enumerate(stops):
+            tu.stop_time_update.add(stop_sequence=n, stop_id=stop)
+    assert [t["route"] for t in delfi.extract(feed, set())] == ["de:hvv:U1:_1", "x:ICE"]
