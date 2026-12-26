@@ -29,7 +29,7 @@ def platform_pairs(observed, extra_pairs):
         (r["from_station_id"], r["from_platform"], r["to_station_id"], r["to_platform"])
         for r in observed["segment_tracks"]
     ]
-    return list(dict.fromkeys(pairs + [tuple(p) for p in extra_pairs]))
+    return list(dict.fromkeys(pairs + [tuple(p) for p in [*extra_pairs, *observed.get("extra_pairs", [])]]))
 
 
 def trips(pairs, assign):

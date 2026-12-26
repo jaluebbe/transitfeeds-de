@@ -387,3 +387,12 @@ def test_export_reports_unplaced_and_spread(tmp_path):
     kinds = {i["kind"]: i for i in json.loads(out.read_text())["issues"]}
     assert kinds["unplaced"]["trip"] == "B_1__C_1"
     assert kinds["platform_spread"]["trip"] == "A Gleis 1/Gleis 2" and kinds["platform_spread"]["value"] == 56
+
+
+def test_extra_pairs_in_observed_file():
+    row = {"from_station_id": "A", "from_platform": "Gleis 1", "to_station_id": "B", "to_platform": "Gleis 1"}
+    observed = {"segment_tracks": [row], "extra_pairs": [["A", "Gleis 1", "B", "Gleis 3"]]}
+    assert pfaedle_input.platform_pairs(observed, []) == [
+        ("A", "Gleis 1", "B", "Gleis 1"),
+        ("A", "Gleis 1", "B", "Gleis 3"),
+    ]
