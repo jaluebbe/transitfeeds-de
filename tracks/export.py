@@ -104,7 +104,7 @@ def build(shapes, osm, observed, assign, extra_pairs):
         (r["from_station_id"], r["from_platform"], r["to_station_id"], r["to_platform"])
         for r in observed["segment_tracks"]
     ]
-    pairs = list(dict.fromkeys(seen + [tuple(p) for p in extra_pairs]))
+    pairs = list(dict.fromkeys(seen + [tuple(p) for p in [*extra_pairs, *observed.get("extra_pairs", [])]]))
     seen = set(seen)
     tracks, issues = [], []
     for a_st, a_pl, b_st, b_pl in pairs:

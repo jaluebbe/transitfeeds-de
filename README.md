@@ -112,7 +112,8 @@ Steps, each a script under `tracks/` (needs `shapely` and `requests`,
 3. `pfaedle_input.py`: one GTFS trip per pair, stops on their tracks, and the OSM
    tracks without station names and stop tags, so pfaedle snaps each stop to the
    track under it. `tracks.extra_pairs` adds pairs never observed (special routes,
-   e.g. the Moorkamp curve Schlump Gl. 2 -> Christuskirche).
+   e.g. the Moorkamp curve Schlump Gl. 2 -> Christuskirche); an optional
+   `extra_pairs` list in the observed file does the same.
 4. pfaedle, with snapping limited to 3 m (the default 100 m picks neighbouring tracks).
 5. `export.py`: checks each shape (end more than 2.5 m from the stop, reversal,
    detour, nothing drawn), reports observed pairs with an unplaced platform and
