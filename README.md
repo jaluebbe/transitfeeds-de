@@ -100,18 +100,24 @@ Steps, each a script under `tracks/` (needs `shapely` and `requests`,
 
 1. `fetch_osm.py`: tracks of the region (`tracks.bbox`, `tracks.railway` in the
    region file) and the platforms along them from Overpass, trying several servers.
-2. `assign_platforms.py`: puts each observed platform on an OSM track. Tracks
-   along an OSM platform (`railway=platform`) are the candidates; the observed
-   tracks decide which platform is on which, a matching `railway:track_ref`
-   helps. The stop point is the platform centre on that track. Without an OSM
-   platform, the track most observed tracks run on is taken.
+2. `assign_platforms.py`: puts each observed platform on an OSM track. Stations
+   whose equally named platforms share their coordinates (one station under two
+   IDs) are placed together. Tracks along an OSM platform (`railway=platform`,
+   not one tagged for other modes only) are the candidates, per track the
+   platform nearest to the station; the observed tracks decide which platform is
+   on which, a matching `railway:track_ref` helps. The stop point is the
+   platform centre on that track. Without an OSM platform, the track most
+   observed tracks run on is taken; if it runs along a platform of the station,
+   the stop point is the platform centre as well.
 3. `pfaedle_input.py`: one GTFS trip per pair, stops on their tracks, and the OSM
    tracks without station names and stop tags, so pfaedle snaps each stop to the
    track under it. `tracks.extra_pairs` adds pairs never observed (special routes,
    e.g. the Moorkamp curve Schlump Gl. 2 -> Christuskirche).
 4. pfaedle, with snapping limited to 3 m (the default 100 m picks neighbouring tracks).
 5. `export.py`: checks each shape (end more than 2.5 m from the stop, reversal,
-   detour, nothing drawn) and writes the result. A result with more issues than
+   detour, nothing drawn), reports observed pairs with an unplaced platform and
+   platforms of a station placed more than 40 m further apart than observed,
+   and writes the result. A result with more issues than
    the previous file is not written unless `FORCE=1`.
 
 ```

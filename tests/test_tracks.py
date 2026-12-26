@@ -1,6 +1,7 @@
 import json
 import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 from conftest import ROOT, load
@@ -305,3 +306,84 @@ def test_overpass_gives_up():
     session = FakeSession([FakeResponse(504)] * 3)
     with pytest.raises(RuntimeError):
         fetch_osm.fetch("q", ["a"], session=session, sleep=lambda s: None)
+
+
+def test_track_split_at_platform(tmp_path):
+    """The stop lies at the platform centre even if the track is split into two ways there."""
+    path = osm_fixture(tmp_path)
+    data = json.loads(path.read_text())
+    south = next(e for e in data["elements"] if e.get("id") == 100)
+    split = south["nodes"].index(south["nodes"][5])  # node at x=-50
+    data["elements"].append({"type": "way", "id": 101, "nodes": south["nodes"][split:], "tags": dict(south["tags"])})
+    south["nodes"] = south["nodes"][: split + 1]
+    path.write_text(json.dumps(data))
+    result = assign_platforms.Assigner(
+        geo.OsmExtract(path), geo.load_observed(observed_fixture(tmp_path)), "subway"
+    ).run()
+    gl1 = next(r for r in result if r["platform"] == "Gleis 1")
+    assert gl1["way"] == 101
+    assert gl1["lon"] == pytest.approx(LON, abs=0.5 * DLON)
+
+
+def test_platform_of_other_mode_ignored(tmp_path):
+    path = osm_fixture(tmp_path)
+    data = json.loads(path.read_text())
+    next(e for e in data["elements"] if e.get("id") == 300)["tags"]["train"] = "yes"
+    path.write_text(json.dumps(data))
+    result = assign_platforms.Assigner(
+        geo.OsmExtract(path), geo.load_observed(observed_fixture(tmp_path)), "subway"
+    ).run()
+    assert {r["method"] for r in result} == {"observed"}
+
+
+def test_one_station_under_two_ids(tmp_path):
+    """Platforms of station B equal those of A; only A has observed tracks for Gleis 2."""
+    obs_path = observed_fixture(tmp_path)
+    data = json.loads(obs_path.read_text())
+    data["platforms"] += [
+        {"station_id": "B", "name": "Gleis 1", "lon": pt(0, 1)[0], "lat": pt(0, 1)[1]},
+        {"station_id": "B", "name": "Gleis 2", "lon": pt(0, 3)[0], "lat": pt(0, 3)[1]},
+    ]
+    obs_path.write_text(json.dumps(data))
+    osm = geo.OsmExtract(osm_fixture(tmp_path))
+    result = assign_platforms.Assigner(osm, geo.load_observed(obs_path), "subway").run()
+    by_key = {(r["station_id"], r["platform"]): r for r in result}
+    for pl, way in (("Gleis 1", 100), ("Gleis 2", 200)):
+        assert by_key[("A", pl)]["way"] == by_key[("B", pl)]["way"] == way
+        assert by_key[("A", pl)]["lat"] == by_key[("B", pl)]["lat"]
+
+
+def test_export_reports_unplaced_and_spread(tmp_path):
+    args = export_fixture(tmp_path, {"A_1__B_1": [pt(x, 0) for x in range(0, 201, 20)]})
+    obs = json.loads(Path(args[2]).read_text())
+    obs["segment_tracks"].append(
+        {
+            "from_station_id": "B",
+            "from_platform": "Gleis 1",
+            "to_station_id": "C",
+            "to_platform": "Gleis 1",
+            "track": "[]",
+        }
+    )
+    obs["platforms"] = [
+        {"station_id": "A", "name": "Gleis 1", "lon": pt(0, 0)[0], "lat": pt(0, 0)[1]},
+        {"station_id": "A", "name": "Gleis 2", "lon": pt(0, 4)[0], "lat": pt(0, 4)[1]},
+    ]
+    Path(args[2]).write_text(json.dumps(obs))
+    assign = json.loads(Path(args[3]).read_text())
+    assign.append(
+        {
+            "station_id": "A",
+            "platform": "Gleis 2",
+            "way": 200,
+            "track_ref": "2",
+            "lon": pt(60, 4)[0],
+            "lat": pt(60, 4)[1],
+        }
+    )
+    Path(args[3]).write_text(json.dumps(assign))
+    out = tmp_path / "tracks.json"
+    export.main(args + [str(out)])
+    kinds = {i["kind"]: i for i in json.loads(out.read_text())["issues"]}
+    assert kinds["unplaced"]["trip"] == "B_1__C_1"
+    assert kinds["platform_spread"]["trip"] == "A Gleis 1/Gleis 2" and kinds["platform_spread"]["value"] == 56
