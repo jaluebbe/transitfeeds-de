@@ -47,7 +47,10 @@ station table and `route_ids.txt`, write the train numbers of today and tomorrow
 17 6 * * * cd /path/to/transitfeeds-de && DATA=/path/to/data STATIONS_CSV=/path/to/openstation/stations.csv STATION_PREFIX=de:02000 ROUTE_IDS_COPY=/path/to/data/delfi/route_ids.txt ON_NEW_ROUTES="docker compose -f /path/to/docker-compose.yml restart delfi-logger" scripts/daily.sh >> /path/to/data/daily.log 2>&1
 ```
 
-`DELFI_GTFS_URL` goes into `.env` in the repository directory. The station
+With `KEEP_FULL=2` the job also keeps the two newest complete DELFI feeds
+(`delfi_gtfs_YYYYMMDD.zip`, about 650 MB each) in `$DATA/gtfs`, to cut out other
+regions or lines without a second download and to match real-time trip IDs of
+the previous week. `DELFI_GTFS_URL` goes into `.env` in the repository directory. The station
 table comes from OpenStation, occasionally (57 of the 7,500 requests per day):
 
 ```

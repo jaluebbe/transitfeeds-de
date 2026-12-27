@@ -9,6 +9,7 @@
 #   STATION_PREFIX  DHID prefix always kept in the station table (optional, e.g. de:02000)
 #   ROUTE_IDS_COPY  where to copy route_ids.txt of a new timetable (optional)
 #   ON_NEW_ROUTES   command run after copying new route IDs (optional)
+#   KEEP_FULL       keep the newest N complete DELFI feeds in $DATA/gtfs (optional)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,7 +20,7 @@ gtfs="$DATA/gtfs"
 current="$gtfs/current"
 mkdir -p "$gtfs" "$current" "$DATA/numbers"
 
-python3 gtfs/fetch_delfi.py --region "$REGION" --out "$gtfs" || echo "fetch failed, using the last timetable"
+python3 gtfs/fetch_delfi.py --region "$REGION" --out "$gtfs" ${KEEP_FULL:+--keep-full "$KEEP_FULL"} || echo "fetch failed, using the last timetable"
 
 zip=$(ls -1 "$gtfs"/"${name}"_gtfs_*.zip 2>/dev/null | tail -1)
 if [ -z "$zip" ]; then
