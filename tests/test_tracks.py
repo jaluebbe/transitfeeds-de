@@ -396,3 +396,71 @@ def test_extra_pairs_in_observed_file():
         ("A", "Gleis 1", "B", "Gleis 1"),
         ("A", "Gleis 1", "B", "Gleis 3"),
     ]
+
+
+route = load("tracks/route.py", "route")
+
+
+def crossover_osm(tmp_path):
+    """Two parallel tracks 4 m apart, joined by a crossover from south x=100 to north x=140."""
+    elements, nid = [], [0]
+
+    def node(x, y):
+        nid[0] += 1
+        lon, lat = pt(x, y)
+        elements.append({"type": "node", "id": nid[0], "lon": lon, "lat": lat})
+        return nid[0]
+
+    south = [node(x, 0) for x in range(0, 301, 20)]
+    north = [node(x, 4) for x in range(0, 301, 20)]
+    elements += [
+        {"type": "way", "id": 100, "nodes": south, "tags": {"railway": "subway"}},
+        {"type": "way", "id": 200, "nodes": north, "tags": {"railway": "subway"}},
+        {"type": "way", "id": 300, "nodes": [south[5], north[7]], "tags": {"railway": "subway"}},
+    ]
+    path = tmp_path / "osm.json"
+    path.write_text(json.dumps({"elements": elements}))
+    return geo.OsmExtract(path)
+
+
+def placed(station, way, x, y):
+    lon, lat = pt(x, y)
+    return {"station_id": station, "platform": "Gleis 1", "way": way, "lon": lon, "lat": lat}
+
+
+def test_route_follows_crossover_without_reversal(tmp_path, monkeypatch):
+    monkeypatch.setattr(route, "ALT_RADIUS_M", 0.0)
+    osm = crossover_osm(tmp_path)
+    ends = [placed("A", 100, 10, 0), placed("B", 200, 290, 4), placed("C", 200, 10, 4), placed("D", 100, 290, 0)]
+    r = route.Router(osm, ends, "subway")
+    coords, moved = r.path(("A", "Gleis 1"), ("B", "Gleis 1"))
+    assert moved == [] and 280 < osm.proj.line(coords).length < 285
+    assert r.path(("B", "Gleis 1"), ("A", "Gleis 1")) is not None
+    # north x=10 to south x=290 would reverse at the crossover
+    assert r.path(("C", "Gleis 1"), ("D", "Gleis 1")) is None
+
+
+def test_route_moves_end_to_nearby_track(tmp_path):
+    osm = crossover_osm(tmp_path)
+    r = route.Router(osm, [placed("C", 200, 10, 4), placed("D", 100, 290, 0)], "subway")
+    coords, moved = r.path(("C", "Gleis 1"), ("D", "Gleis 1"))
+    assert moved in (["start"], ["end"])
+    assert 280 < osm.proj.line(coords).length < 290
+
+
+def test_export_replaces_reversing_shape(tmp_path):
+    shapes = {
+        "A_1__B_1": [pt(0, 0), pt(100, 0), pt(50, 0), pt(200, 0)],
+        "B_1__A_1": [pt(200, 0), pt(0, 0)],
+    }
+    args = export_fixture(tmp_path, shapes)
+    region = tmp_path / "region.json"
+    region.write_text(json.dumps({"tracks": {"railway": "subway", "route_check": True}}))
+    out = tmp_path / "tracks.json"
+    assert export.main(args + [str(out), "--region", str(region)]) == 0
+    result = json.loads(out.read_text())
+    tracks = {(t["from_station_id"], t["to_station_id"]): t for t in result["tracks"]}
+    assert tracks[("A", "B")]["source"] == "router" and tracks[("A", "B")]["length_m"] == 200
+    assert tracks[("B", "A")]["source"] == "pfaedle"
+    assert result["issues"] == []
+    assert result["notes"] == [{"trip": "A_1__B_1", "kind": "replaced", "value": "reversal"}]
