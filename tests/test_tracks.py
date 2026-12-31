@@ -464,3 +464,16 @@ def test_export_replaces_reversing_shape(tmp_path):
     assert tracks[("B", "A")]["source"] == "pfaedle"
     assert result["issues"] == []
     assert result["notes"] == [{"trip": "A_1__B_1", "kind": "replaced", "value": "reversal"}]
+
+
+def test_export_notes_platform_on_other_track(tmp_path):
+    args = export_fixture(tmp_path, {"A_1__B_1": [pt(x, 0) for x in range(0, 201, 20)]})
+    obs = json.loads(Path(args[2]).read_text())
+    obs["platforms"] = [
+        {"station_id": "A", "name": "Gleis 1", "lon": pt(30, 4)[0], "lat": pt(30, 4)[1]},
+        {"station_id": "B", "name": "Gleis 1", "lon": pt(230, 0.5)[0], "lat": pt(230, 0.5)[1]},
+    ]
+    Path(args[2]).write_text(json.dumps(obs))
+    out = tmp_path / "tracks.json"
+    export.main(args + [str(out)])
+    assert json.loads(out.read_text())["notes"] == [{"trip": "A Gleis 1", "kind": "platform_offset", "value": 4.0}]

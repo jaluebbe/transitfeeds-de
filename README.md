@@ -130,6 +130,9 @@ Steps, each a script under `tracks/` (needs `shapely` and `requests`,
    replaced shapes, routed paths that start or end on another track than the
    placed platform (`platform_track`) and pfaedle shapes more than 30 m off the
    routed path (`router_differs`); notes do not count as issues.
+   `platform_offset` notes a platform whose observed point lies more than 10 m
+   across from its OSM track, or more than 3 m while another track is at least
+   1.5 m closer: probably placed on the wrong track.
 
 ```
 OBSERVED=/path/to/observed.json WORK=/path/to/tracks_work tracks/build.sh
