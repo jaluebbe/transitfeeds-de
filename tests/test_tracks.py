@@ -114,18 +114,29 @@ def test_turn_angles():
     assert geo.turn_angles([(0, 0), (0.1, 0), (10, 0)]) == []
 
 
-@pytest.mark.parametrize("refs", [("1", "2"), ("2", "1"), (None, None)])
-def test_platforms_follow_observed_tracks(tmp_path, refs):
+@pytest.mark.parametrize(
+    "refs, strong, method",
+    [(("1", "2"), True, "track_ref"), (("2", "1"), False, "platform"), ((None, None), True, "platform")],
+)
+def test_platforms_follow_observed_tracks(tmp_path, refs, strong, method):
     osm = geo.OsmExtract(osm_fixture(tmp_path, refs))
-    result = assign_platforms.Assigner(osm, geo.load_observed(observed_fixture(tmp_path)), "subway").run()
+    result = assign_platforms.Assigner(osm, geo.load_observed(observed_fixture(tmp_path)), "subway", strong).run()
     by_name = {r["platform"]: r for r in result}
-    # observed tracks outweigh a contradicting track_ref
+    # with --weak-track-ref, observed tracks outweigh a contradicting track_ref
     assert by_name["Gleis 1"]["way"] == 100 and by_name["Gleis 2"]["way"] == 200
-    assert {r["method"] for r in result} == {"platform"}
+    assert {r["method"] for r in result} == {method}
     # stop point: platform centre projected onto the track
     assert by_name["Gleis 1"]["lat"] == pytest.approx(LAT, abs=0.2 * DLAT)
     assert by_name["Gleis 2"]["lat"] == pytest.approx(LAT + 4 * DLAT, abs=0.2 * DLAT)
     assert by_name["Gleis 1"]["lon"] == pytest.approx(LON, abs=0.5 * DLON)
+
+
+def test_track_refs_of_all_platforms_decide(tmp_path):
+    osm = geo.OsmExtract(osm_fixture(tmp_path, ("2", "1")))
+    result = assign_platforms.Assigner(osm, geo.load_observed(observed_fixture(tmp_path)), "subway").run()
+    by_name = {r["platform"]: r for r in result}
+    assert by_name["Gleis 1"]["way"] == 200 and by_name["Gleis 2"]["way"] == 100
+    assert {r["method"] for r in result} == {"track_ref"}
 
 
 def test_fallback_without_osm_platform(tmp_path):

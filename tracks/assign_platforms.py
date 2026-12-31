@@ -1,14 +1,17 @@
 """Place each observed platform (station + platform name) on an OSM track.
 
 Usage:
-  python tracks/assign_platforms.py OSM_JSON OBSERVED_JSON OUT_JSON [--railway subway]
+  python tracks/assign_platforms.py OSM_JSON OBSERVED_JSON OUT_JSON [--railway subway] [--weak-track-ref]
 
 Stations whose equally named platforms share their coordinates (one station under two
 IDs) are placed together. Primary rule: tracks running along an OSM platform
 (railway=platform) are the candidates, per physical track the platform nearest to the
 station; each observed platform gets the candidate its observed tracks run closest to
-(one platform per track, best total), a matching railway:track_ref helps. The stop
-point is the platform centre projected onto that track.
+(one platform per track, best total). If every platform of a station has its own
+candidate whose railway:track_ref equals the platform number, those refs decide
+(observed tracks can be drawn on the wrong track); otherwise a matching ref only helps.
+--weak-track-ref: a matching ref only helps, for regions where track_ref is not the
+platform number. The stop point is the platform centre projected onto that track.
 Fallback (no OSM platform, or observed tracks far off): the OSM track most observed
 tracks run on next to the observed platform coordinate; if that track runs along a
 platform of the station, its stop point is the platform centre as well.
@@ -32,6 +35,7 @@ MIN_ALONG_M = 20.0
 GTI_WINDOW_M = 120.0
 NO_GTI_COST = 50.0
 TRACK_REF_BONUS = 1.5
+TRACK_REF_RULE_BONUS = 1000.0
 FALLBACK_DIST_M = 5.0
 ON_TRACK_M = 3.0
 NEAR_PLATFORM_M = 30.0
@@ -98,8 +102,9 @@ def station_groups(platforms):
 
 
 class Assigner:
-    def __init__(self, osm: OsmExtract, observed: dict, railway: str):
+    def __init__(self, osm: OsmExtract, observed: dict, railway: str, strong_track_ref: bool = True):
         self.osm, self.proj = osm, osm.proj
+        self.strong_track_ref = strong_track_ref
         all_tracks = osm.tracks(railway)
         self.tracks = [w for w in all_tracks if w.get("tags", {}).get("service") in (None, "siding")]
         self.lines = [osm.line(w) for w in self.tracks]
@@ -196,12 +201,14 @@ class Assigner:
         cand = self.candidates(station)
         if not cand:
             return {}
+        refs = {i: self.tracks[i].get("tags", {}).get("railway:track_ref") for i in cand}
+        matching = {pl: {i for i in cand if refs[i] and refs[i] == pl.replace("Gleis ", "")} for pl in names}
+        ruled = self.strong_track_ref and all(matching.values()) and len(set().union(*matching.values())) >= len(names)
         cost, dist = {}, {}
         for pl in names:
             for i, stop in cand.items():
                 d = self.observed_cost(station, pl, i, stop)
-                ref = self.tracks[i].get("tags", {}).get("railway:track_ref")
-                bonus = TRACK_REF_BONUS if ref and ref == pl.replace("Gleis ", "") else 0.0
+                bonus = (TRACK_REF_RULE_BONUS if ruled else TRACK_REF_BONUS) if i in matching[pl] else 0.0
                 dist[(pl, i)] = d
                 cost[(pl, i)] = (NO_GTI_COST if d is None else d) - bonus
         k = min(len(names), len(cand))
@@ -211,7 +218,7 @@ class Assigner:
                 total = sum(cost[(pl, i)] for pl, i in zip(subset, perm))
                 if best is None or total < best[0]:
                     best = (total, dict(zip(subset, perm)))
-        return {pl: (i, cand[i], dist[(pl, i)]) for pl, i in best[1].items()}
+        return {pl: (i, cand[i], dist[(pl, i)], ruled) for pl, i in best[1].items()}
 
     def votes(self, station, platform):
         """Fallback track index -> number of observed tracks running on it at the platform."""
@@ -257,8 +264,11 @@ class Assigner:
             hit = primary.get(pl)
             # observed tracks that do not reach the candidate do not confirm it
             unconfirmed = hit and hit[2] is None and self.observed.get((group, pl))
-            if hit and not unconfirmed and (hit[2] is None or hit[2] <= FALLBACK_DIST_M):
-                i, stop, d = hit
+            if hit and hit[3]:
+                i, stop, d, _ = hit
+                way, method = self.tracks[i], "track_ref"
+            elif hit and not unconfirmed and (hit[2] is None or hit[2] <= FALLBACK_DIST_M):
+                i, stop, d, _ = hit
                 way, method = self.tracks[i], "platform"
             else:
                 fallback = fallback if fallback is not None else self.by_votes(group)
@@ -299,11 +309,15 @@ def main(argv=None):
     ap.add_argument("observed", type=Path)
     ap.add_argument("out", type=Path)
     ap.add_argument("--railway", default="subway")
+    ap.add_argument("--weak-track-ref", action="store_true")
     a = ap.parse_args(argv)
-    result = Assigner(OsmExtract(a.osm), load_observed(a.observed), a.railway).run()
+    result = Assigner(OsmExtract(a.osm), load_observed(a.observed), a.railway, not a.weak_track_ref).run()
     a.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
     placed = collections.Counter(r.get("method") for r in result)
-    print(f"{placed['platform']} on OSM platforms, {placed['observed']} by observed tracks, {placed[None]} unplaced")
+    print(
+        f"{placed['platform']} on OSM platforms, {placed['track_ref']} by track_ref, "
+        f"{placed['observed']} by observed tracks, {placed[None]} unplaced"
+    )
 
 
 if __name__ == "__main__":

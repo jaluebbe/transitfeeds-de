@@ -108,7 +108,11 @@ Steps, each a script under `tracks/` (needs `shapely` and `requests`,
    IDs) are placed together. Tracks along an OSM platform (`railway=platform`,
    not one tagged for other modes only) are the candidates, per track the
    platform nearest to the station; the observed tracks decide which platform is
-   on which, a matching `railway:track_ref` helps. The stop point is the
+   on which, a matching `railway:track_ref` helps. If every platform of a station
+   has its own candidate whose `railway:track_ref` is the platform number, the
+   refs decide (observed tracks may be drawn on the wrong track);
+   `tracks.weak_track_ref` in the region file turns this off where `track_ref`
+   is not the platform number. The stop point is the
    platform centre on that track. Without an OSM platform, the track most
    observed tracks run on is taken; if it runs along a platform of the station,
    the stop point is the platform centre as well.

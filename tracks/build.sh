@@ -25,7 +25,11 @@ if [ -n "${OSM_JSON:-}" ]; then
 else
     python3 tracks/fetch_osm.py "$WORK/osm.json" --region "$REGION"
 fi
-python3 tracks/assign_platforms.py "$WORK/osm.json" "$OBSERVED" "$WORK/assign.json"
+assign_args=(--railway "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tracks", {}).get("railway", "subway"))' "$REGION")")
+if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("tracks", {}).get("weak_track_ref") else 1)' "$REGION"; then
+    assign_args+=(--weak-track-ref)
+fi
+python3 tracks/assign_platforms.py "$WORK/osm.json" "$OBSERVED" "$WORK/assign.json" "${assign_args[@]}"
 python3 tracks/pfaedle_input.py "$WORK/osm.json" "$OBSERVED" "$WORK/assign.json" "$WORK" --region "$REGION"
 
 # Stops must snap to the track under them, not to a neighbouring one (pfaedle allows 100 m by default).
