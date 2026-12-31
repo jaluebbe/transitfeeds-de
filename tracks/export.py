@@ -17,6 +17,10 @@ network (route.py). A pfaedle shape that is missing or reverses is replaced by t
 if one exists (track "source": "router"). Notes, which do not count as issues: replaced
 shapes, routed paths that start or end on another track than the placed platform
 (platform_track), and pfaedle shapes further than ROUTE_DIFF_M from the routed path.
+
+Also a note per platform whose observed point lies across from its OSM track by more than
+OFFSET_FAR_M, or by more than OFFSET_M while another track is OFFSET_GAIN_M closer
+(platform_offset): then the platform is probably placed on the wrong track.
 """
 
 import argparse
@@ -31,6 +35,8 @@ from pathlib import Path
 
 from geo import OsmExtract, load_observed, stop_id, turn_angles
 from route import Router
+from shapely.geometry import Point
+from shapely.strtree import STRtree
 
 END_OFFSET_M = 2.5
 REVERSAL_DEG = 120.0
@@ -38,6 +44,10 @@ DETOUR_FACTOR = 2.5
 DETOUR_SLACK_M = 500.0
 SPREAD_M = 40.0
 ROUTE_DIFF_M = 30.0
+OFFSET_M = 3.0
+OFFSET_GAIN_M = 1.5
+OFFSET_FAR_M = 10.0
+OFFSET_SEARCH_M = 30.0
 ATTRIBUTION = "© OpenStreetMap contributors (ODbL)"
 
 
@@ -99,7 +109,44 @@ def spread_issues(assign, observed, proj):
     return issues
 
 
-def build(shapes, osm, observed, assign, extra_pairs, router=None):
+def lateral(line, p):
+    """Distance of point p across line, ignoring how far along or beyond its ends p lies."""
+    s = line.project(p)
+    q, a, b = line.interpolate(s), line.interpolate(max(0.0, s - 5)), line.interpolate(min(line.length, s + 5))
+    dx, dy = b.x - a.x, b.y - a.y
+    n = math.hypot(dx, dy) or 1.0
+    return abs((p.x - q.x) * -dy / n + (p.y - q.y) * dx / n)
+
+
+def offset_notes(assign, observed, osm, railway):
+    """Platforms whose observed point lies across from their track (see module docstring)."""
+    proj = osm.proj
+    seen = {
+        (p["station_id"], p["name"]): Point(proj.xy(p["lon"], p["lat"]))
+        for p in observed["platforms"]
+        if p.get("lon") is not None
+    }
+    ways = {w["id"]: osm.line(w) for w in osm.tracks(railway)}
+    ids = list(ways)
+    tree = STRtree([ways[i] for i in ids])
+    notes = []
+    for r in assign:
+        p = seen.get((r["station_id"], r["platform"]))
+        if not r["way"] or p is None or r["way"] not in ways:
+            continue
+        own = lateral(ways[r["way"]], p)
+        others = [
+            lateral(ways[ids[j]], p)
+            for j in tree.query(p.buffer(OFFSET_SEARCH_M))
+            if ids[j] != r["way"] and ways[ids[j]].distance(p) <= OFFSET_SEARCH_M
+        ]
+        if own > OFFSET_FAR_M or (own > OFFSET_M and min(others, default=math.inf) < own - OFFSET_GAIN_M):
+            trip = f"{r['station_id']} {r['platform']}"
+            notes.append({"trip": trip, "kind": "platform_offset", "value": round(own, 1)})
+    return notes
+
+
+def build(shapes, osm, observed, assign, extra_pairs, router=None, railway="subway"):
     proj = osm.proj
     stops = {stop_id(r["station_id"], r["platform"]): r for r in assign if r["way"]}
     lines = {}
@@ -159,6 +206,7 @@ def build(shapes, osm, observed, assign, extra_pairs, router=None):
             }
         )
     issues += spread_issues(assign, observed, proj)
+    notes += offset_notes(assign, observed, osm, railway)
     platforms = [
         {k: r[k] for k in ("station_id", "platform", "lon", "lat", "way", "track_ref")} for r in assign if r["way"]
     ]
@@ -187,10 +235,10 @@ def main(argv=None):
     region = json.loads(a.region.read_text(encoding="utf-8")).get("tracks", {}) if a.region else {}
     osm = OsmExtract(a.osm)
     assign = json.loads(a.assign.read_text(encoding="utf-8"))
-    router = Router(osm, assign, region.get("railway", "subway")) if region.get("route_check") else None
-    result = build(
-        read_shapes(a.pfaedle_out), osm, load_observed(a.observed), assign, region.get("extra_pairs", []), router
-    )
+    observed = load_observed(a.observed)
+    railway = region.get("railway", "subway")
+    router = Router(osm, assign, railway) if region.get("route_check") else None
+    result = build(read_shapes(a.pfaedle_out), osm, observed, assign, region.get("extra_pairs", []), router, railway)
     counts = collections.Counter(i["kind"] for i in result["issues"])
     print(f"{len(result['tracks'])} tracks, issues: {dict(counts) or 'none'}")
     for i in result["issues"]:
