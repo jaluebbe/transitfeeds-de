@@ -123,6 +123,13 @@ Steps, each a script under `tracks/` (needs `shapely` and `requests`,
    platforms of a station placed more than 40 m further apart than observed,
    and writes the result. A result with more issues than
    the previous file is not written unless `FORCE=1`.
+   With `tracks.route_check` in the region file, `route.py` also routes each pair
+   on the OSM tracks (no reversal between two stops; start or end may move to
+   another track within 20 m at a penalty). A pfaedle shape that is missing or
+   reverses is replaced by the routed path (`source: "router"`). `notes` lists
+   replaced shapes, routed paths that start or end on another track than the
+   placed platform (`platform_track`) and pfaedle shapes more than 30 m off the
+   routed path (`router_differs`); notes do not count as issues.
 
 ```
 OBSERVED=/path/to/observed.json WORK=/path/to/tracks_work tracks/build.sh
@@ -130,8 +137,8 @@ OBSERVED=/path/to/observed.json WORK=/path/to/tracks_work tracks/build.sh
 
 Output `tracks.json`: `osm_base`, `generated_at`, `attribution`, `platforms`
 (station, platform, stop point, OSM way), `tracks` (one per platform pair:
-stations, platforms, `lines`, `special`, `length_m`, `coordinates` as
-`[lon, lat]`) and `issues`. The geometry is OpenStreetMap data (ODbL): maps
+stations, platforms, `lines`, `special`, `length_m`, `source`, `coordinates` as
+`[lon, lat]`), `issues` and `notes`. The geometry is OpenStreetMap data (ODbL): maps
 using it must credit "© OpenStreetMap contributors".
 
 ## Findings

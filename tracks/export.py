@@ -11,6 +11,12 @@ pairs with a platform not placed on OSM, and platforms of a station placed much 
 apart than observed (platform_spread). The observed tracks are not compared: their
 geometry is what this build replaces. With --previous, a result with more issues than the
 previous file is not written (exit code 2) unless --force is given.
+
+With "route_check" in the region's tracks settings, every pair is also routed on the OSM
+network (route.py). A pfaedle shape that is missing or reverses is replaced by that path
+if one exists (track "source": "router"). Notes, which do not count as issues: replaced
+shapes, routed paths that start or end on another track than the placed platform
+(platform_track), and pfaedle shapes further than ROUTE_DIFF_M from the routed path.
 """
 
 import argparse
@@ -24,12 +30,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from geo import OsmExtract, load_observed, stop_id, turn_angles
+from route import Router
 
 END_OFFSET_M = 2.5
 REVERSAL_DEG = 120.0
 DETOUR_FACTOR = 2.5
 DETOUR_SLACK_M = 500.0
 SPREAD_M = 40.0
+ROUTE_DIFF_M = 30.0
 ATTRIBUTION = "© OpenStreetMap contributors (ODbL)"
 
 
@@ -91,7 +99,7 @@ def spread_issues(assign, observed, proj):
     return issues
 
 
-def build(shapes, osm, observed, assign, extra_pairs):
+def build(shapes, osm, observed, assign, extra_pairs, router=None):
     proj = osm.proj
     stops = {stop_id(r["station_id"], r["platform"]): r for r in assign if r["way"]}
     lines = {}
@@ -106,7 +114,7 @@ def build(shapes, osm, observed, assign, extra_pairs):
     ]
     pairs = list(dict.fromkeys(seen + [tuple(p) for p in [*extra_pairs, *observed.get("extra_pairs", [])]]))
     seen = set(seen)
-    tracks, issues = [], []
+    tracks, issues, notes = [], [], []
     for a_st, a_pl, b_st, b_pl in pairs:
         sa, sb = stop_id(a_st, a_pl), stop_id(b_st, b_pl)
         if sa not in stops or sb not in stops:
@@ -115,11 +123,28 @@ def build(shapes, osm, observed, assign, extra_pairs):
             continue
         trip = f"{sa}__{sb}"
         coords = shapes.get(trip)
-        if not coords or len(coords) < 2:
-            issues.append({"trip": trip, "kind": "missing"})
+        if coords and len(coords) < 2:
+            coords = None
+        found = check(trip, coords, stops, proj) if coords else [{"trip": trip, "kind": "missing"}]
+        source = "pfaedle"
+        routed = router.path((a_st, a_pl), (b_st, b_pl)) if router else None
+        if routed:
+            routed, moved = routed
+            if moved:
+                notes.append({"trip": trip, "kind": "platform_track", "value": "/".join(moved)})
+            bad = [i["kind"] for i in found if i["kind"] in ("missing", "reversal")]
+            if bad:
+                notes.append({"trip": trip, "kind": "replaced", "value": bad[0]})
+                coords, source = routed, "router"
+                found = check(trip, coords, stops, proj)
+            else:
+                diff = proj.line(coords).hausdorff_distance(proj.line(routed))
+                if diff > ROUTE_DIFF_M:
+                    notes.append({"trip": trip, "kind": "router_differs", "value": round(diff)})
+        issues += found
+        if not coords:
             continue
         special = (a_st, a_pl, b_st, b_pl) not in seen
-        issues += check(trip, coords, stops, proj)
         tracks.append(
             {
                 "from_station_id": a_st,
@@ -129,6 +154,7 @@ def build(shapes, osm, observed, assign, extra_pairs):
                 "lines": lines.get((a_st, b_st), []),
                 "special": special,
                 "length_m": round(proj.line(coords).length),
+                "source": source,
                 "coordinates": [[round(lon, 6), round(lat, 6)] for lon, lat in coords],
             }
         )
@@ -143,6 +169,7 @@ def build(shapes, osm, observed, assign, extra_pairs):
         "platforms": platforms,
         "tracks": tracks,
         "issues": issues,
+        "notes": notes,
     }
 
 
@@ -158,17 +185,18 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
     region = json.loads(a.region.read_text(encoding="utf-8")).get("tracks", {}) if a.region else {}
+    osm = OsmExtract(a.osm)
+    assign = json.loads(a.assign.read_text(encoding="utf-8"))
+    router = Router(osm, assign, region.get("railway", "subway")) if region.get("route_check") else None
     result = build(
-        read_shapes(a.pfaedle_out),
-        OsmExtract(a.osm),
-        load_observed(a.observed),
-        json.loads(a.assign.read_text(encoding="utf-8")),
-        region.get("extra_pairs", []),
+        read_shapes(a.pfaedle_out), osm, load_observed(a.observed), assign, region.get("extra_pairs", []), router
     )
     counts = collections.Counter(i["kind"] for i in result["issues"])
     print(f"{len(result['tracks'])} tracks, issues: {dict(counts) or 'none'}")
     for i in result["issues"]:
         print(f"  {i['kind']}: {i['trip']} {i.get('value', '')}")
+    for i in result["notes"]:
+        print(f"  note {i['kind']}: {i['trip']} {i['value']}")
     if a.previous and a.previous.exists() and not a.force:
         before = len(json.loads(a.previous.read_text(encoding="utf-8")).get("issues", []))
         if len(result["issues"]) > before:
