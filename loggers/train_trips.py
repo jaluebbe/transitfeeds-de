@@ -48,6 +48,7 @@ Environment:
 
 import argparse
 import csv
+import html
 import json
 import logging
 import os
@@ -77,6 +78,7 @@ import train_cache
 import train_map
 from train_view import (
     LONG_DISTANCE,
+    current_messages,
     describe,
     planned_time,
     record,
@@ -113,6 +115,13 @@ PORT = int(os.environ.get("PORT", "8080"))
 SAVE_INTERVAL = 300
 FINISHED_AFTER_S = 900
 SAME_CALL_S = 3600
+# Permanent attributes such as bicycle transport are left out.
+MESSAGE_KINDS = {
+    "risCauseCodes": "reason",
+    "disruptions": "disruption",
+    "notes": "note",
+    "risQualityDeviations": "equipment",
+}
 BATCH = 200
 SIRI_ID = re.compile(r"(\d+)-(.+?)-(\d+)-(\d{6})(?:_|$)")
 
@@ -141,6 +150,7 @@ def new_stop(eva):
         "dep_cancelled": False,
         "platform": None,
         "platform_planned": None,
+        "messages": {},
     }
 
 
@@ -193,6 +203,27 @@ def merge_route(route, entry, kind):
     before = [r for r in before if r[0] != eva]
     after = [r for r in after if r[0] != eva]
     return before + [[eva, bool(entry.get("cancelled"))]] + after
+
+
+def plain(text):
+    """Text without markup and line breaks."""
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", text or "")).split())
+
+
+def board_messages(board):
+    """{ID: message} of a board. The IDs are only valid within this board."""
+    result = {}
+    for bucket, kind in MESSAGE_KINDS.items():
+        for message in (board.get("messages") or {}).get(bucket) or []:
+            description = (message.get("descriptions") or [{}])[0]
+            long = plain(description.get("text"))
+            text = plain(description.get("textShort")) or long
+            if text:
+                entry = {"kind": kind, "text": text}
+                if long and long != text:
+                    entry["long"] = long
+                result[message["messageID"]] = entry
+    return result
 
 
 def numbers(refs):
@@ -275,10 +306,11 @@ class Trips:
                 names = place.get("localizedNames") or [{}]
                 if names[0].get("name"):
                     self.names[place["evaNumber"]] = names[0]["name"]
+            messages = board_messages(board)
             for entry in board.get(kind) or []:
-                self.add_entry(kind, entry, ts)
+                self.add_entry(kind, entry, ts, messages)
 
-    def add_entry(self, kind, entry, ts):
+    def add_entry(self, kind, entry, ts, messages):
         info = entry["journeyInfo"]
         transport = entry["transport"]
         start = epoch(info["scheduledStartTime"])
@@ -315,6 +347,14 @@ class Trips:
         )
         stop[f"{side}_real"] = entry.get("timeType") == "REAL"
         stop[f"{side}_cancelled"] = bool(entry.get("cancelled"))
+        stop["messages"] = {
+            **stop["messages"],
+            side: [
+                messages[i]
+                for i in entry.get("messages") or []
+                if i in messages
+            ],
+        }
         for field, key in (
             ("platform", "platform"),
             ("platform_planned", "platformSchedule"),
@@ -507,6 +547,7 @@ class Trips:
                         "arrival": section["arrival"],
                         "next": self.names.get(section["next"]),
                         "delay": section["delay"],
+                        "reasons": current_messages(trip["stops"], now)[0],
                     }
                 )
         return {"now": now, "trains": trains, "without_position": unknown}
@@ -750,6 +791,10 @@ def print_train(train, with_stops):
     )
     if not with_stops:
         return
+    for text in train["reasons"]:
+        print(f"  reason: {text}")
+    for notice in train["notices"]:
+        print(f"  {notice['kind']}: {notice['text']}")
     print(f"  {'arrival':<11}{'departure':<10}{'track':>6}")
     for s in train["stops"]:
         columns = []

@@ -391,3 +391,68 @@ def test_destination_of_a_train(placed, module):
     add(placed, "arrivals", entry(D, 40, cancelled=True), ts=1)
     (train,) = placed.positions(NOW)["trains"]
     assert train["destination"] == "Hamburg Hbf"
+
+
+def test_messages_of_the_stops_ahead(placed):
+    messages = {
+        "risCauseCodes": [
+            {"messageID": 1, "descriptions": [{"text": "Baum"}]},
+            {"messageID": 2, "descriptions": [{"text": "Tiere"}]},
+        ],
+        "disruptions": [
+            {
+                "messageID": 3,
+                "descriptions": [
+                    {"textShort": "Kurz", "text": "Lang<br>&amp; breit"}
+                ],
+            }
+        ],
+        "attributes": [{"messageID": 4, "descriptions": [{"text": "Fahrrad"}]}],
+        "risQualityDeviations": [
+            {"messageID": 5, "descriptions": [{"text": "WC fehlt"}]}
+        ],
+    }
+
+    def board(kind, *entries, ts=0):
+        placed.add_board(
+            kind,
+            {"scrapeTs": at(ts), kind: list(entries), "messages": messages},
+        )
+
+    board("departures", entry(B, -10, 7, [C], messages=[1, 4]))
+    board("arrivals", entry(C, 20, 7, [B], messages=[2, 4, 5, 3, 9]))
+    (train,) = placed.positions(NOW)["trains"]
+    assert train["reasons"] == ["Tiere"]
+    detail = shown(placed, train["id"])
+    assert detail["reasons"] == ["Tiere"]
+    assert detail["notices"] == [
+        {"kind": "disruption", "text": "Kurz", "long": "Lang & breit"},
+        {"kind": "equipment", "text": "WC fehlt"},
+    ]
+    assert "messages" not in detail["stops"][0]
+
+    board("arrivals", entry(C, 20, 7, [B]), ts=1)
+    (train,) = placed.positions(NOW)["trains"]
+    assert train["reasons"] == []
+
+
+def test_messages_of_a_train_in_both_sources(placed):
+    regional = entry(C, 20, 6, [B], type="REGIONAL_TRAIN", messages=[1])
+    regional["transport"]["line"] = {"name": "RE15"}
+    regional["journeyInfo"].update(
+        headerJourneyNumber=90294,
+        headerAdministrationId="W3",
+        origin={"evaNumber": "8000263"},
+    )
+    cause = {"messageID": 1, "descriptions": [{"text": "Baum"}]}
+    placed.add_board(
+        "arrivals",
+        {
+            "scrapeTs": at(0),
+            "arrivals": [regional],
+            "messages": {"risCauseCodes": [cause]},
+        },
+    )
+    placed.add_siri(NOW, [siri_journey()])
+    (train,) = placed.positions(NOW)["trains"]
+    assert train["reasons"] == ["Baum"]

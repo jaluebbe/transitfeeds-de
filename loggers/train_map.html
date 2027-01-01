@@ -32,6 +32,14 @@
   #detail header { display: flex; align-items: start; gap: 8px; }
   #detail h2 { flex: 1; margin: 0; font-size: 17px; }
   #detail p { margin: 2px 0 8px; color: var(--soft); }
+  #detail .delay { color: var(--ink); font-weight: 600; }
+  .notices { list-style: none; margin: 0 0 10px; padding: 0; }
+  .notices li { margin-bottom: 4px; padding: 5px 8px; border-left: 3px solid #93a0ad; background: #f3f6f8; font-size: 13px;
+    overflow-wrap: anywhere; }
+  .notices .disruption { border-color: #c62828; }
+  .notices .equipment { border-color: #e08e00; }
+  .notices summary { cursor: pointer; }
+  #detail .notices p { margin: 4px 0 0; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
   th { text-align: left; font-weight: 600; font-size: 12px; color: var(--soft); }
   th, td { padding: 4px 6px 4px 0; vertical-align: top; border-bottom: 1px solid var(--line); }
@@ -100,6 +108,9 @@ const clock = (ts) => ts
 const minutes = (delay) => Math.round(delay / 60);
 const delayText = (delay) => delay === null ? "ohne Echtzeit"
   : minutes(delay) > 0 ? `+${minutes(delay)} min` : minutes(delay) < 0 ? `${minutes(delay)} min` : "pünktlich";
+
+const withReasons = (text, train) =>
+  (train.cancelled || minutes(train.delay) > 0) && train.reasons?.length ? `${text} · ${train.reasons.join(" · ")}` : text;
 
 for (const [color, text] of [...DELAYS.map((d) => [d[1], d[2]]), [NO_REALTIME, "ohne Echtzeit"]]) {
   const item = el("li");
@@ -199,12 +210,29 @@ function timeCell(stop, side) {
   return cell;
 }
 
+function notices(train, opened) {
+  if (!train.notices.length) return [];
+  const list = el("ul", undefined, "notices");
+  for (const notice of train.notices) {
+    const item = el("li", undefined, notice.kind);
+    if (notice.long) {
+      const more = el("details");
+      more.open = opened.includes(notice.text);
+      more.append(el("summary", notice.text), el("p", notice.long));
+      item.append(more);
+    } else item.append(notice.text);
+    list.append(item);
+  }
+  return [list];
+}
+
 async function show(id) {
   const response = await fetch(`train?id=${encodeURIComponent(id)}`);
   if (id !== selected) return;
   if (!response.ok) return close();
   const train = await response.json();
   const scroll = $("detail").scrollTop;
+  const opened = [...$("detail").querySelectorAll("details[open] summary")].map((s) => s.textContent);
   const header = el("header");
   const button = el("button", "Schließen");
   button.onclick = close;
@@ -224,8 +252,11 @@ async function show(id) {
     table.append(row);
   }
   $("detail").replaceChildren(header,
-    el("p", `${name("origin")} – ${name("destination")}. ${delayText(train.delay)}. Daten ${age < 1 ? "aktuell" : `${age} min alt`}.`),
-    table);
+    el("p", `${name("origin")} – ${name("destination")}`),
+    el("p", withReasons(train.cancelled ? "Fällt aus" : delayText(train.delay), train), "delay"),
+    ...notices(train, opened),
+    table,
+    el("p", `Daten ${age < 1 ? "aktuell" : `${age} min alt`}`));
   $("detail").hidden = false;
   $("detail").scrollTop = scroll;
   const places = train.stops.filter((s) => s.position);
@@ -374,7 +405,7 @@ map.on("load", () => {
     node.append(el("b", `${train.label}${train.destination ? ` nach ${train.destination}` : ""}`));
     if (train.number && !train.label.endsWith(train.number)) node.append(el("span", `Zugnummer ${train.number}`));
     if (train.next) node.append(el("span", `Nächster Halt ${train.next}, ${clock(train.arrival)}`));
-    node.append(el("span", delayText(train.delay)));
+    node.append(el("span", withReasons(delayText(train.delay), train)));
     popup.setLngLat(position(train)).setDOMContent(node).addTo(map);
   });
   map.on("mouseout", () => popup.remove());

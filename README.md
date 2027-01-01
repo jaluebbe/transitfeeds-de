@@ -154,7 +154,9 @@ data sources or the collector. All keys expire, Redis needs no persistence.
 With `STATION_COORDS` (a table with `eva`, `lat`, `lon`) for the collector, the web
 server shows a map of all running trains at `/`. Positions are estimated: on the straight line between
 two stops, by the time passed. A train without real-time data at a stop keeps the
-delay of the stop before. `MAP_STYLE` sets another background map. Stops of
+delay of the stop before. Trains from OpenBoards show the reason for a
+delay, disruptions, missing equipment and notes; permanent attributes such as
+bicycle transport are left out. `MAP_STYLE` sets another background map. Stops of
 private operators missing in the DB tables are looked up in the nationwide DELFI
 timetable (`DELFI_GTFS`); `train_trips.py unknown` lists the rest. The example
 publishes the port on localhost only; reach it with an SSH tunnel:

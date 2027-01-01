@@ -38,6 +38,32 @@ def current_delay(last, following, at_stop):
     return None
 
 
+def current_messages(stops, now):
+    """(reasons for the delay, other notices) at the stops ahead.
+
+    Messages of passed stops are no longer updated. The reasons are those of
+    the nearest stop that has any.
+    """
+    ahead = [s for s in stops if (arrives(s) or planned_time(s)) > now]
+    reasons, notices = [], []
+    for stop in ahead or stops[-1:]:
+        found = [
+            m
+            for side in ("arr", "dep")
+            for m in (stop.get("messages") or {}).get(side, [])
+        ]
+        if not reasons:
+            texts = (m["text"] for m in found if m["kind"] == "reason")
+            reasons = list(dict.fromkeys(texts))
+        for message in found:
+            known = {m["text"] for m in notices}
+            if message["kind"] != "reason" and message["text"] not in known:
+                notices.append(message)
+    order = ("disruption", "equipment", "note")
+    notices.sort(key=lambda m: order.index(m["kind"]))
+    return reasons, notices
+
+
 def title(train):
     if train["line"] and train.get("type") not in LONG_DISTANCE:
         return f"{train['line']} ({train['number']})"
@@ -62,7 +88,7 @@ def describe(trip, names, now):
         stops.append(
             {
                 "name": names.get(stop["eva"]),
-                **stop,
+                **{k: v for k, v in stop.items() if k != "messages"},
                 "cancelled": cancelled,
             }
         )
@@ -91,6 +117,7 @@ def describe(trip, names, now):
     else:
         status = "finished"
     known = {s["eva"] for s in stops}
+    reasons, notices = current_messages(trip["stops"], now)
     return {
         **{k: v for k, v in trip.items() if k not in HIDDEN},
         "origin_name": names.get(trip["origin"]),
@@ -100,6 +127,8 @@ def describe(trip, names, now):
         "last_stop": last and last["eva"],
         "next_stop": following and following["eva"],
         "delay": current_delay(last, following, at_stop),
+        "reasons": reasons,
+        "notices": notices,
         "age": now - trip["updated"],
         "stops": stops,
         "stops_without_data": [

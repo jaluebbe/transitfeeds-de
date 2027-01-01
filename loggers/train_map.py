@@ -36,6 +36,7 @@ def merge_stops(stops, newer):
                 for field in (side, f"{side}_real", f"{side}_cancelled"):
                     stop[field] = other[field]
                 stop["platform"] = other["platform"] or stop["platform"]
+                stop["messages"] = other["messages"]
         merged.append(stop)
     return merged
 
