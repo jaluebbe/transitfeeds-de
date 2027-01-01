@@ -97,7 +97,7 @@ class Poller:
         self.calls += 1
         try:
             r = self.session.post(
-                f"{self.url}/{kind}", json=self.body(group), timeout=30
+                f"{self.url}/{kind}", json=self.body(group), timeout=10
             )
             if r.status_code == 200:
                 board = r.json()
