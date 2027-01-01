@@ -105,3 +105,10 @@ def test_newest_timetable_skips_complete_feeds(monkeypatch, tmp_path):
     assert rt.newest_zip(tmp_path).name == "hamburg_gtfs_20261228.zip"
     assert rt.newest_zip(tmp_path / "hamburg_gtfs_*.zip").name == "hamburg_gtfs_20261228.zip"
     assert rt.newest_zip(tmp_path / "bremen_gtfs_*.zip") is None
+
+
+def test_trip_without_service_date_is_skipped(monkeypatch, tmp_path):
+    rt = load("loggers/realtime_stops.py", "realtime_stops", monkeypatch, {})
+    tt = rt.Timetable(gtfs_zip(tmp_path / "hamburg_gtfs_20270101.zip"))
+    no_date = {"id": "t1", "route": "r1", "date": "", "rel": 0, "stops": [[2, "de:02000:2:1:1", None, None, 60, 0]]}
+    assert list(rt.delfi_entries([no_date], tt)) == []
