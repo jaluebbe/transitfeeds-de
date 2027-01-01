@@ -103,7 +103,7 @@ planned local departure), with delay, cancellation and platform per source:
 ```
 
 DELFI trip updates often carry only delays, so it needs the filtered timetable
-(`--gtfs`, the newest `*_gtfs_*.zip` of a directory); a delay holds for the
+(`--gtfs`, e.g. `data/gtfs/hamburg_gtfs_*.zip`: the newest match is used); a delay holds for the
 following stops until the next update. SIRI stops named by EVA number need the
 station table (`--stations`). Only departures from 2 h ago to 3 h ahead at
 stations of the timetable or station table are written. Each source stays

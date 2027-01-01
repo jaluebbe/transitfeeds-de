@@ -23,7 +23,7 @@ mapped to their DHID with the station table (stations/filter_stations.py).
 Usage:
   python realtime_stops.py --delfi /data/delfi/latest.json \\
       --siri siri=/data/siri/siri_latest.json --siri siri_vbn=/data/siri/siri_vbn_latest.json \\
-      --gtfs /data/gtfs --stations /data/gtfs/stations_hamburg.csv --out /data/realtime/realtime_stops.json
+      --gtfs "/data/gtfs/hamburg_gtfs_*.zip" --stations /data/gtfs/stations_hamburg.csv --out /data/realtime/realtime_stops.json
 """
 
 import argparse
@@ -58,10 +58,15 @@ def gtfs_secs(text):
 
 
 def newest_zip(path: Path):
-    if path.is_file():
+    """path itself, the newest match of a glob like /data/gtfs/hamburg_gtfs_*.zip, or in
+    a directory the newest *_gtfs_*.zip that is not a complete feed (delfi_gtfs_*)."""
+    if "*" in path.name:
+        zips = path.parent.glob(path.name)
+    elif path.is_dir():
+        zips = (z for z in path.glob("*_gtfs_*.zip") if not z.name.startswith("delfi_"))
+    else:
         return path
-    zips = sorted(path.glob("*_gtfs_*.zip"))
-    return zips[-1] if zips else None
+    return max(zips, key=lambda z: (z.stem.rsplit("_", 1)[-1], z.name), default=None)
 
 
 class Timetable:
@@ -210,7 +215,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--delfi", type=Path, help="latest.json of delfi_logger.py")
     ap.add_argument("--siri", action="append", default=[], help="NAME=PATH of a siri[_NAME]_latest.json")
-    ap.add_argument("--gtfs", type=Path, help="filtered GTFS zip, or a directory: its newest *_gtfs_*.zip")
+    ap.add_argument("--gtfs", type=Path, help="filtered GTFS zip, a glob like DIR/hamburg_gtfs_*.zip, or a directory")
     ap.add_argument("--stations", help="station table with eva, dhid (stations/filter_stations.py)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--interval", type=int, default=int(os.environ.get("INTERVAL", "30")))
