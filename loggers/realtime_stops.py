@@ -117,6 +117,8 @@ def delfi_entries(trips, timetable):
         by_station = {station(u[0]): u for u in updates.values()}
         static = timetable.stops.get(t["id"]) if timetable else None
         if static:
+            if not t.get("date"):
+                continue  # no service date: planned times unknown
             base = datetime.strptime(t["date"], "%Y%m%d").replace(tzinfo=TZ)
             delay = None
             for seq, stop_id, secs in static:
