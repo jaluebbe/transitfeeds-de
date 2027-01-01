@@ -14,6 +14,7 @@ Usage:
   python train_trips.py            run the service
   python train_trips.py 1072       show trains by number (asks the service)
   python train_trips.py RE7        show running trains of a line
+  python train_trips.py unknown    stops without name or coordinates
   python train_trips.py stats      state of the service
   python train_trips.py coverage   summary of the coverage files
   python train_trips.py compare    OpenBoards against SIRI for the same trains
@@ -230,6 +231,32 @@ class Trips:
                     self.eva_dhid[eva] = dhid
                     self.dhid_eva.setdefault(dhid, eva)
 
+    def load_coordinates(self, path):
+        self.coordinates, names = train_map.load_coordinates(path)
+        self.names = {**names, **self.names}
+
+    def unknown_stops(self):
+        """Stops without name or coordinates, the most frequent first."""
+        found = {}
+        with self.lock:
+            for trips in (self.openboards, self.siri):
+                for trip in trips.values():
+                    for stop in trip["stops"]:
+                        eva = stop["eva"]
+                        if eva in self.names and eva in self.coordinates:
+                            continue
+                        entry = found.setdefault(
+                            eva,
+                            {
+                                "name": self.names.get(eva),
+                                "position": eva in self.coordinates,
+                                "count": 0,
+                                "example": f"{trip['source']} {title(trip)}",
+                            },
+                        )
+                        entry["count"] += 1
+        return dict(sorted(found.items(), key=lambda x: -x[1]["count"]))
+
     def add_board(self, kind, board):
         ts = epoch(board.get("scrapeTs")) or int(time.time())
         with self.lock:
@@ -305,7 +332,10 @@ class Trips:
         """EVA number of a SIRI stop, the reference itself if unknown."""
         if not (ref or "").startswith("de:"):
             return ref
-        return self.dhid_eva.get(":".join(ref.split(":")[:3]), ref)
+        parts = ref.split(":")[:3]
+        if parts[-1] in self.names:  # named by EVA number: de:02000:8000147
+            return parts[-1]
+        return self.dhid_eva.get(":".join(parts), ref)
 
     def add_siri(self, ts, journeys):
         trips = {}
@@ -752,13 +782,21 @@ def query(text):
         forecast_log.print_forecasts(DATA_DIR)
         return
     base = f"http://127.0.0.1:{PORT}"
-    if text in ("stats", "compare"):
+    if text in ("stats", "compare", "unknown"):
         url = f"{base}/{text}"
     else:
         key = "number" if text.isdigit() else "line"
         url = f"{base}/trains?{urllib.parse.urlencode({key: text})}"
     with urllib.request.urlopen(url, timeout=30) as response:
         result = json.load(response)
+    if text == "unknown":
+        for eva, s in result.items():
+            place = "" if s["position"] else "no coordinates"
+            print(
+                f"{s['count']:>5}  {eva:<28} {s['name'] or '-':<32}"
+                f" {place:<15} {s['example']}"
+            )
+        return
     if text in ("stats", "compare"):
         print(json.dumps(result, indent=1))
         return
@@ -786,6 +824,8 @@ def make_handler(trips):
             elif url.path == "/train":
                 train = trips.train(args.get("id"))
                 self.reply(*((200, train) if train else (404, {})))
+            elif url.path == "/unknown":
+                self.reply(200, trips.unknown_stops())
             elif url.path == "/compare":
                 self.reply(200, trips.compare())
             elif url.path == "/trains" and (number or line):
@@ -888,7 +928,7 @@ def serve():
     else:
         log.warning("no STATIONS_CSV: stops of private operators stay DHIDs")
     if STATION_COORDS:
-        trips.coordinates = train_map.load_coordinates(STATION_COORDS)
+        trips.load_coordinates(STATION_COORDS)
     client = start_mqtt(trips) if MQTT_USER else None
     if siri_logger.URL:
         threading.Thread(target=poll_siri, args=(trips,), daemon=True).start()
@@ -933,7 +973,7 @@ def main():
     parser.add_argument(
         "query",
         nargs="?",
-        help="number, line, stats, coverage, compare or forecasts",
+        help="number, line, stats, unknown, coverage, compare or forecasts",
     )
     args = parser.parse_args()
     if args.query:

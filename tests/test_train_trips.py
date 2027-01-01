@@ -301,3 +301,22 @@ def test_delay_is_carried_to_stops_without_realtime(module):
         (A, 700, 700, 600),
         (B, 1000, 1000, 600),
     ]
+
+
+def test_names_and_eva_numbers_from_the_coordinates_table(trips, tmp_path):
+    path = tmp_path / "coords.csv"
+    path.write_text("eva,lat,lon,name\n8400058,52.4,4.9,Amsterdam\n")
+    trips.names["8000001"] = "A"
+    trips.load_coordinates(path)
+    assert trips.names == {"8400058": "Amsterdam", "8000001": "A"}
+    assert trips.eva("de:02000:8000001:1") == "8000001"
+
+
+def test_unknown_stops_are_listed(trips):
+    add_regular(trips)
+    trips.names[A] = "A"
+    trips.coordinates = {A: (8, 52), B: (9, 52)}
+    unknown = trips.unknown_stops()
+    assert set(unknown) == {B, C}
+    assert unknown[B]["position"] and not unknown[C]["position"]
+    assert unknown[C]["example"] == "openboards ICE 1072"

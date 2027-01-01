@@ -8,12 +8,15 @@ import csv
 
 
 def load_coordinates(path):
-    """{EVA number: (lon, lat)} of a table with eva, lat, lon."""
+    """({EVA number: (lon, lat)}, {EVA number: name}) of a table with
+    eva, lat, lon and optionally name."""
+    coordinates, names = {}, {}
     with open(path, encoding="utf-8") as f:
-        return {
-            r["eva"]: (float(r["lon"]), float(r["lat"]))
-            for r in csv.DictReader(f)
-        }
+        for r in csv.DictReader(f):
+            coordinates[r["eva"]] = float(r["lon"]), float(r["lat"])
+            if r.get("name"):
+                names[r["eva"]] = r["name"]
+    return coordinates, names
 
 
 def merge_stops(stops, newer):
