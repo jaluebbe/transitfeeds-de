@@ -456,3 +456,48 @@ def test_messages_of_a_train_in_both_sources(placed):
     placed.add_siri(NOW, [siri_journey()])
     (train,) = placed.positions(NOW)["trains"]
     assert train["reasons"] == ["Baum"]
+
+
+def test_outdated_times_are_estimated(module):
+    def stop(eva, arr, arr_delay, dep, dep_delay, ts, real=False):
+        result = module.new_stop(eva)
+        for side, planned, delay in (
+            ("arr", arr, arr_delay),
+            ("dep", dep, dep_delay),
+        ):
+            if planned is not None:
+                result[f"{side}_planned"] = planned * 60
+                result[side] = (planned + delay) * 60
+                result[f"{side}_ts"] = ts
+                result[f"{side}_real"] = real
+        return result
+
+    def delays(stops):
+        return [
+            (s[side] - s[f"{side}_planned"]) // 60
+            for s in module.settled(stops)
+            for side in ("arr", "dep")
+            if s[side]
+        ]
+
+    a = stop(A, None, 0, 10, 210, 100)
+    b = stop(B, 24, 86, 27, 86, 50)
+    c = stop(C, 105, 179, 107, 179, 99)
+    result = module.settled([a, b, c])
+    assert delays([a, b, c]) == [210, 210, 210, 179, 179]
+    assert result[1]["arr_estimated"] and "arr_estimated" not in b
+    assert "arr_estimated" not in result[2]
+
+    # The delay went down: the older, larger one in between is wrong.
+    a = stop(A, None, 0, 10, 40, 100)
+    b = stop(B, 24, 200, 27, 200, 50)
+    c = stop(C, 105, 35, 107, 35, 99)
+    assert delays([a, b, c]) == [40, 40, 40, 35, 35]
+
+    # Actual times outrank newer forecasts.
+    a = stop(A, None, 0, 10, 60, 100)
+    b = stop(B, 24, 5, None, 0, 50, real=True)
+    assert delays([a, b]) == [5, 5]
+
+    fine = [stop(A, None, 0, 10, 9, 1), stop(B, 24, 4, 30, 0, 2)]
+    assert module.settled(fine) is fine

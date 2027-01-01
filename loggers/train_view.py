@@ -4,6 +4,10 @@ Shared by train_trips.py, which collects the trips, and train_web.py, which
 serves them from Redis.
 """
 
+import bisect
+
+# A train may make up time, but hardly more than this share of the schedule.
+MIN_RUNNING_SHARE = 0.4
 LONG_DISTANCE = {"HIGH_SPEED_TRAIN", "INTERCITY_TRAIN", "INTER_REGIONAL_TRAIN"}
 HIDDEN = {"stops", "seen", "route", "counted", "revision"}
 
@@ -25,6 +29,55 @@ def arrives(stop):
 
 def departs(stop):
     return best(stop, "dep") or best(stop, "arr")
+
+
+def settled(stops):
+    """Stops with outdated times replaced, as far as they contradict newer ones.
+
+    The boards of the stations are not equally old: after a jump of the delay a
+    train would reach some stops before it left the previous one. Of two such
+    times the actual or newer one is kept, the other is estimated from the delay
+    of the stop before. Without the age of the times (SIRI) nothing is changed.
+    """
+    calls = [
+        (i, side)
+        for i, stop in enumerate(stops)
+        for side in ("arr", "dep")
+        if stop[side]
+        and stop.get(f"{side}_ts")
+        and stop[f"{side}_planned"]
+        and not stop[f"{side}_cancelled"]
+    ]
+    time = lambda c: stops[c[0]][c[1]]
+    planned = lambda c: stops[c[0]][f"{c[1]}_planned"]
+
+    def fits(a, b):
+        share = 0 if a[0] == b[0] else MIN_RUNNING_SHARE
+        return time(b) - time(a) >= share * (planned(b) - planned(a)) - 60
+
+    if all(fits(a, b) for a, b in zip(calls, calls[1:])):
+        return stops
+    trust = lambda c: (
+        stops[c[0]][f"{c[1]}_real"],
+        stops[c[0]][f"{c[1]}_ts"],
+    )
+    kept = []
+    for call in sorted(calls, key=trust, reverse=True):
+        at = bisect.bisect(kept, call)
+        if (not at or fits(kept[at - 1], call)) and (
+            at == len(kept) or fits(call, kept[at])
+        ):
+            kept.insert(at, call)
+    stops = [dict(stop) for stop in stops]
+    for call in set(calls) - set(kept):
+        at = bisect.bisect(kept, call)
+        near = kept[at - 1] if at else kept[0]
+        estimate = planned(call) + time(near) - planned(near)
+        if at and at < len(kept):
+            estimate = min(estimate, time(kept[at]))
+        stops[call[0]][call[1]] = estimate
+        stops[call[0]][f"{call[1]}_estimated"] = True
+    return stops
 
 
 def current_delay(last, following, at_stop):
@@ -78,6 +131,7 @@ def short_title(trip):
 
 def describe(trip, names, now):
     """State of a trip at a time, with the names of its stops."""
+    trip = {**trip, "stops": settled(trip["stops"])}
     stops = []
     for stop in trip["stops"]:
         cancelled = all(

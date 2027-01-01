@@ -243,7 +243,8 @@ function timeCell(stop, side) {
   if (stop[`${side}_cancelled`]) cell.className = "cancelled";
   else if (stop[side]) {
     const late = minutes(stop[side] - planned);
-    if (late) cell.append(" ", el("span", late > 0 ? `+${late}` : late, late >= 3 ? "late" : ""));
+    const about = stop[`${side}_estimated`] ? "≈" : "";
+    if (late) cell.append(" ", el("span", `${about}${late > 0 ? "+" : ""}${late}`, late >= 3 ? "late" : ""));
   }
   return cell;
 }
@@ -295,6 +296,8 @@ async function show(id) {
     ...beside({ ...train, id }),
     ...notices(train, opened),
     table,
+    ...(train.stops.some((s) => s.arr_estimated || s.dep_estimated)
+      ? [el("p", "≈ geschätzt, weil die Meldung dieses Halts älter ist und nicht zu den übrigen passt")] : []),
     el("p", `Daten ${age < 1 ? "aktuell" : `${age} min alt`}`));
   $("detail").hidden = false;
   $("detail").scrollTop = scroll;

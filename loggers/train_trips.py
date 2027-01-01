@@ -82,6 +82,7 @@ from train_view import (
     describe,
     planned_time,
     record,
+    settled,
     short_title,
     title,
 )
@@ -346,6 +347,7 @@ class Trips:
             else epoch(entry.get("time"))
         )
         stop[f"{side}_real"] = entry.get("timeType") == "REAL"
+        stop[f"{side}_ts"] = ts
         stop[f"{side}_cancelled"] = bool(entry.get("cancelled"))
         stop["messages"] = {
             **stop["messages"],
@@ -527,7 +529,8 @@ class Trips:
             for key, trip in self.views().items():
                 if trip["cancelled"]:
                     continue
-                section = train_map.locate(trip["stops"], self.coordinates, now)
+                stops = settled(trip["stops"])
+                section = train_map.locate(stops, self.coordinates, now)
                 if not section:
                     status = describe(trip, self.names, now)["status"]
                     unknown += status == "running"
@@ -547,7 +550,7 @@ class Trips:
                         "arrival": section["arrival"],
                         "next": self.names.get(section["next"]),
                         "delay": section["delay"],
-                        "reasons": current_messages(trip["stops"], now)[0],
+                        "reasons": current_messages(stops, now)[0],
                     }
                 )
         return {"now": now, "trains": trains, "without_position": unknown}
@@ -795,7 +798,7 @@ def print_train(train, with_stops):
         print(f"  reason: {text}")
     for notice in train["notices"]:
         print(f"  {notice['kind']}: {notice['text']}")
-    print(f"  {'arrival':<11}{'departure':<10}{'track':>6}")
+    print(f"  {'arrival':<12}{'departure':<11}{'track':>6}")
     for s in train["stops"]:
         columns = []
         for kind in ("arr", "dep"):
@@ -804,7 +807,9 @@ def print_train(train, with_stops):
             shift = (
                 f"{round((live - planned) / 60):+d}" if live and planned else ""
             )
-            columns.append(f"{clock(planned)} {shift:<4}")
+            if shift and s.get(f"{kind}_estimated"):
+                shift = f"~{shift}"
+            columns.append(f"{clock(planned)} {shift:<5}")
         platform = s["platform"] or s["platform_planned"] or ""
         note = "  cancelled" if s["cancelled"] else ""
         print(
