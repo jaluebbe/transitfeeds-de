@@ -1,4 +1,5 @@
 import sys
+import zipfile
 from datetime import datetime, timedelta
 
 import pytest
@@ -15,7 +16,14 @@ A, B, C, D = "8000001", "8000002", "8000003", "8000004"
 @pytest.fixture
 def module(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "loggers"))
-    for name in ("siri_logger", "openboards_poll", "forecast_log", "train_map"):
+    for name in (
+        "siri_logger",
+        "openboards_poll",
+        "forecast_log",
+        "train_map",
+        "stop_places",
+        "realtime_stops",
+    ):
         monkeypatch.delitem(sys.modules, name, raising=False)
     return load(
         "loggers/train_trips.py",
@@ -320,3 +328,34 @@ def test_unknown_stops_are_listed(trips):
     assert set(unknown) == {B, C}
     assert unknown[B]["position"] and not unknown[C]["position"]
     assert unknown[C]["example"] == "openboards ICE 1072"
+
+
+def test_unknown_stops_are_looked_up_in_the_timetable(
+    module, trips, tmp_path, monkeypatch
+):
+    with zipfile.ZipFile(tmp_path / "delfi_gtfs_20261228.zip", "w") as z:
+        z.writestr(
+            "stops.txt",
+            "stop_id,stop_name,stop_lat,stop_lon\n"
+            "de:03454:8910:1:1,Platform,1,2\n"
+            "de:03454:8910,Station,52.5,7.3\n"
+            f"de:1:{B}:2,B,52,9\n"
+            "de:9:9,Other,1,1\n",
+        )
+    trips.add_siri(NOW, [siri_journey()])
+    trips.names[C] = "Known"
+    places = module.stop_places.StopPlaces(
+        tmp_path / "delfi_gtfs_*.zip", tmp_path
+    )
+    trips.complete_stops(places)
+    ref = "de:03454:8910:91:2"
+    assert trips.names[ref] == "Station"
+    assert trips.coordinates[ref] == (7.3, 52.5)
+    assert trips.names[B] == "B" and trips.names[C] == "Known"
+
+    scans = []
+    monkeypatch.setattr(module.stop_places, "scan", lambda *a: scans.append(a))
+    trips.complete_stops(places)
+    assert scans == []
+    again = module.stop_places.StopPlaces(places.feed, tmp_path)
+    assert again.places == places.places

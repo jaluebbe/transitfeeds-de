@@ -23,6 +23,7 @@ other regions need their own.
 | `loggers/openboards_poll.py` | OpenBoards requests for a list of stations, used by `train_trips.py` |
 | `loggers/forecast_log.py` | accuracy of the delay forecasts of OpenBoards, SIRI and GTI, used by `train_trips.py` |
 | `loggers/train_map.py`, `train_map.html` | map of the running trains, served by `train_trips.py` |
+| `loggers/stop_places.py` | names and coordinates of stops from the nationwide timetable, used by `train_trips.py` |
 | `loggers/alerts_logger.py` | GTFS-RT service alerts as new/changed/gone events |
 | `loggers/openboards_logger.py` | DB OpenBoards departures of a few stations (raw responses) |
 | `stations/openstation_netex.py` | Download DB OpenStation NeTEx (all stations) as `stations.csv` |
@@ -146,7 +147,9 @@ file is only read, no GTI requests are made. The records are kept for
 With `STATION_COORDS` (a table with `eva`, `lat`, `lon`) the service shows a map of
 all running trains at `/`. Positions are estimated: on the straight line between
 two stops, by the time passed. A train without real-time data at a stop keeps the
-delay of the stop before. `MAP_STYLE` sets another background map. The example
+delay of the stop before. `MAP_STYLE` sets another background map. Stops of
+private operators missing in the DB tables are looked up in the nationwide DELFI
+timetable (`DELFI_GTFS`); `train_trips.py unknown` lists the rest. The example
 publishes the port on localhost only; reach it with an SSH tunnel:
 `ssh -L 8085:127.0.0.1:8085 user@server`, then http://localhost:8085/.
 

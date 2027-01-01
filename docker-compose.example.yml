@@ -89,6 +89,7 @@ services:
       SIRI_URL: ${SIRI_SPNV_URL}
       STATIONS_CSV: /in/openstation/stations.csv
       KEEP_HOURS: "3"
+      DELFI_GTFS: /in/gtfs/delfi_gtfs_*.zip  # kept with KEEP_FULL, see scripts/daily.sh
       # STATION_COORDS: /in/openstation/station_coords.csv  # eva, lat, lon: turns on the map
       # GTI_ARCHIVE: /in/gti/gti_live.sqlite  # HVVMap archive (mount its directory :ro), for forecasts
       OPENBOARDS_STATIONS: /in/gtfs/stations_hamburg.csv  # regional trains around Hamburg

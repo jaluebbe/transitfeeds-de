@@ -36,6 +36,8 @@ Environment:
   SIRI_SKIP_OPERATORS, SIRI_SKIP_CATEGORIES   not a train (default webUET and Bus)
   STATIONS_CSV     table of stations/openstation_netex.py: names, DHID to EVA number
   STATION_COORDS   table with eva, lat, lon for the map (default none)
+  DELFI_GTFS       nationwide DELFI timetable, e.g. /gtfs/delfi_gtfs_*.zip (the newest
+                   is used), for stops missing in these tables (default none)
   MAP_STYLE        MapLibre style of the background map (default OpenFreeMap Positron)
   KEEP_HOURS       hours to keep a trip after its last stop (default 3)
   COVERAGE_DAYS    days to keep the coverage and forecast files (default 14)
@@ -55,6 +57,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter, defaultdict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -68,6 +71,7 @@ import requests
 import forecast_log
 import openboards_poll
 import siri_logger
+import stop_places
 import train_map
 
 TZ = ZoneInfo("Europe/Berlin")
@@ -90,6 +94,7 @@ SKIP_OPERATORS = set(os.environ.get("SIRI_SKIP_OPERATORS", "webUET").split(","))
 SKIP_CATEGORIES = set(os.environ.get("SIRI_SKIP_CATEGORIES", "Bus").split(","))
 STATIONS_CSV = os.environ.get("STATIONS_CSV", "")
 STATION_COORDS = os.environ.get("STATION_COORDS", "")
+DELFI_GTFS = os.environ.get("DELFI_GTFS", "")
 MAP_STYLE = os.environ.get(
     "MAP_STYLE", "https://tiles.openfreemap.org/styles/positron"
 )
@@ -256,6 +261,21 @@ class Trips:
                         )
                         entry["count"] += 1
         return dict(sorted(found.items(), key=lambda x: -x[1]["count"]))
+
+    def complete_stops(self, places):
+        """Fill in unknown stops from stop_places.StopPlaces."""
+        wanted = {
+            ref: self.eva_dhid.get(ref) or stop_places.station(ref)
+            for ref in self.unknown_stops()
+            if ref
+        }
+        places.update(set(wanted.values()))
+        with self.lock:
+            for ref, key in wanted.items():
+                if key in places.places:
+                    name, lon, lat = places.places[key]
+                    self.names.setdefault(ref, name)
+                    self.coordinates.setdefault(ref, (lon, lat))
 
     def add_board(self, kind, board):
         ts = epoch(board.get("scrapeTs")) or int(time.time())
@@ -913,6 +933,14 @@ def poll_siri(trips):
         stop_requested.wait(SIRI_INTERVAL)
 
 
+def watch_stops(trips, places):
+    while not stop_requested.wait(60):
+        try:
+            trips.complete_stops(places)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            log.warning("stop lookup failed: %r", exc)
+
+
 def serve():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
@@ -929,6 +957,11 @@ def serve():
         log.warning("no STATIONS_CSV: stops of private operators stay DHIDs")
     if STATION_COORDS:
         trips.load_coordinates(STATION_COORDS)
+    if DELFI_GTFS:
+        places = stop_places.StopPlaces(Path(DELFI_GTFS), DATA_DIR)
+        threading.Thread(
+            target=watch_stops, args=(trips, places), daemon=True
+        ).start()
     client = start_mqtt(trips) if MQTT_USER else None
     if siri_logger.URL:
         threading.Thread(target=poll_siri, args=(trips,), daemon=True).start()
