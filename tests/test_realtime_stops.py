@@ -96,3 +96,12 @@ def test_window_drops_old_departures(monkeypatch, tmp_path):
     call = ["de:02000:2:1:1", 1, None, None, epoch("06:00"), epoch("06:01"), "1", 0]
     siri = {"journeys": [{"line": "S1", "calls": [call]}]}
     assert rt.build(None, [("siri", siri)], None, {}, epoch("10:00"))["stops"] == {}
+
+
+def test_newest_timetable_skips_complete_feeds(monkeypatch, tmp_path):
+    rt = load("loggers/realtime_stops.py", "realtime_stops", monkeypatch, {})
+    for name in ("hamburg_gtfs_20261221.zip", "hamburg_gtfs_20261228.zip", "delfi_gtfs_20261229.zip"):
+        (tmp_path / name).write_bytes(b"")
+    assert rt.newest_zip(tmp_path).name == "hamburg_gtfs_20261228.zip"
+    assert rt.newest_zip(tmp_path / "hamburg_gtfs_*.zip").name == "hamburg_gtfs_20261228.zip"
+    assert rt.newest_zip(tmp_path / "bremen_gtfs_*.zip") is None
