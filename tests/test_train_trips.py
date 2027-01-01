@@ -368,6 +368,7 @@ def test_stations_with_their_number_of_trains(placed):
     features = placed.stations()["features"]
     found = {f["properties"]["name"]: f["properties"] for f in features}
     assert found["B"]["trains"] == 2 and "A" not in found
+    assert found["B"]["long"] == 1
 
 
 def test_destination_of_a_train(placed, module):

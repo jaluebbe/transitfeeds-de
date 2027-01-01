@@ -474,11 +474,14 @@ class Trips:
 
     def stations(self):
         """Stops of the known trains as GeoJSON, with their number of trains."""
-        count = Counter()
+        count, long_distance = Counter(), Counter()
         with self.lock:
             for trips in (self.openboards, self.siri):
                 for trip in trips.values():
-                    count.update({s["eva"] for s in trip["stops"]})
+                    evas = {s["eva"] for s in trip["stops"]}
+                    count.update(evas)
+                    if trip.get("type") in LONG_DISTANCE:
+                        long_distance.update(evas)
             return {
                 "type": "FeatureCollection",
                 "features": [
@@ -488,7 +491,11 @@ class Trips:
                             "type": "Point",
                             "coordinates": self.coordinates[eva],
                         },
-                        "properties": {"name": self.names[eva], "trains": n},
+                        "properties": {
+                            "name": self.names[eva],
+                            "trains": n,
+                            "long": long_distance[eva],
+                        },
                     }
                     for eva, n in count.items()
                     if eva in self.coordinates and eva in self.names
