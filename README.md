@@ -19,6 +19,7 @@ other regions need their own.
 | `loggers/delfi_logger.py` | GTFS-RT trip updates of selected routes; latest snapshot in `latest.json` |
 | `loggers/siri_logger.py` | SIRI ET journeys filtered by operator, line, category or nearby stops; latest update in `siri[_NAME]_latest.json` |
 | `loggers/realtime_stops.py` | realtime per stop (line, station, planned departure) from the latest DELFI and SIRI snapshots |
+| `loggers/train_trips.py` | live state of all trains in Germany in memory, lookup by train number or line |
 | `loggers/alerts_logger.py` | GTFS-RT service alerts as new/changed/gone events |
 | `loggers/openboards_logger.py` | DB OpenBoards departures of a few stations (raw responses) |
 | `stations/openstation_netex.py` | Download DB OpenStation NeTEx (all stations) as `stations.csv` |
@@ -108,6 +109,29 @@ following stops until the next update. SIRI stops named by EVA number need the
 station table (`--stations`). Only departures from 2 h ago to 3 h ahead at
 stations of the timetable or station table are written. Each source stays
 separate: whether a cancellation holds is for the reader to decide.
+
+## Live lookup of trains
+
+`loggers/train_trips.py` keeps the trains running in Germany in memory:
+long-distance trains from the [OpenBoards MQTT broker](https://bahnvorhersage.de/open-data/open-boards/)
+of bahnvorhersage.de (station boards joined into trips), regional trains and
+S-Bahn from the nationwide SIRI ET feed.
+
+```
+docker compose exec train-trips python train_trips.py 1072      # by number
+docker compose exec train-trips python train_trips.py RE7       # running trains of a line
+docker compose exec train-trips python train_trips.py stats
+docker compose exec train-trips python train_trips.py coverage
+```
+
+The same as JSON: `/trains?number=1072`, `/trains?line=RE7`, `/stats` on port 8080.
+Trips are dropped `KEEP_HOURS` after their last stop and not archived. On disk
+there is only the state of the long-distance trips (a few MB, overwritten) and
+one short line per finished long-distance trip with its expected and seen stops,
+kept for `COVERAGE_DAYS`. `coverage` sums these up; trains missing from the
+broker altogether do not show there. A train without real-time data is shown as
+such, not as on time. Access to the broker is granted by its operator; the terms
+of the DB web boards apply (no commercial use without permission by DB).
 
 ## Tracks per platform pair
 

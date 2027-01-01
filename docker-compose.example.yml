@@ -73,6 +73,20 @@ services:
     environment:
       INTERVAL: "30"
 
+  train-trips:
+    <<: *logger
+    command: ["python", "-u", "train_trips.py"]
+    volumes:
+      - ./certs:/certs:ro
+      - ./data/openstation:/in/openstation:ro  # stations.csv
+      - ./data/trains:/data
+    environment:
+      OPENBOARDS_MQTT_USER: ${OPENBOARDS_MQTT_USER}
+      OPENBOARDS_MQTT_PASSWORD: ${OPENBOARDS_MQTT_PASSWORD}
+      SIRI_URL: ${SIRI_SPNV_URL}
+      STATIONS_CSV: /in/openstation/stations.csv
+      KEEP_HOURS: "3"
+
   alerts-logger:
     <<: *logger
     command: ["python", "-u", "alerts_logger.py"]

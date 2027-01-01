@@ -1,0 +1,725 @@
+"""Live state of all trains in Germany, held in memory for spontaneous lookups.
+
+Long-distance trains come from the OpenBoards MQTT broker of bahnvorhersage.de
+(station boards, joined into trips here), regional trains and S-Bahn from the
+nationwide SIRI ET feed. Trips are dropped KEEP_HOURS after their last stop;
+nothing is archived. Only the long-distance trips are saved to
+DATA_DIR/train_trips_state.json, replaced in one step, to survive a restart.
+DATA_DIR/train_coverage_YYYYMMDD.jsonl gets one short line per finished
+long-distance trip (expected and seen stops) and is deleted after COVERAGE_DAYS.
+
+Usage:
+  python train_trips.py            run the service
+  python train_trips.py 1072       show trains by number (asks the service)
+  python train_trips.py RE7        show running trains of a line
+  python train_trips.py stats      state of the service
+  python train_trips.py coverage   summary of the coverage files
+
+HTTP: /trains?number=1072, /trains?line=RE7[&all=1], /stats (times in epoch seconds)
+
+Environment:
+  OPENBOARDS_MQTT_USER, OPENBOARDS_MQTT_PASSWORD   broker login (empty: no long-distance trains)
+  OPENBOARDS_MQTT_HOST, OPENBOARDS_MQTT_PORT       default openboards.bahnvorhersage.de, 1883
+  SIRI_URL, DELFI_CERT, DELFI_KEY   see siri_logger.py (empty SIRI_URL: no regional trains)
+  SIRI_INTERVAL    seconds between SIRI polls (default 120)
+  SIRI_SKIP_OPERATORS, SIRI_SKIP_CATEGORIES   not a train (default webUET and Bus)
+  STATIONS_CSV     table of stations/openstation_netex.py: names, DHID to EVA number
+  KEEP_HOURS       hours to keep a trip after its last stop (default 3)
+  COVERAGE_DAYS    days to keep the coverage files (default 14)
+  DATA_DIR, PORT   default /data, 8080
+"""
+
+import argparse
+import csv
+import json
+import logging
+import os
+import re
+import signal
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import brotli
+import paho.mqtt.client as mqtt
+import requests
+
+import siri_logger
+
+TZ = ZoneInfo("Europe/Berlin")
+MQTT_HOST = os.environ.get(
+    "OPENBOARDS_MQTT_HOST", "openboards.bahnvorhersage.de"
+)
+MQTT_PORT = int(os.environ.get("OPENBOARDS_MQTT_PORT", "1883"))
+MQTT_USER = os.environ.get("OPENBOARDS_MQTT_USER", "")
+MQTT_PASSWORD = os.environ.get("OPENBOARDS_MQTT_PASSWORD", "")
+SIRI_INTERVAL = int(os.environ.get("SIRI_INTERVAL", "120"))
+SKIP_OPERATORS = set(os.environ.get("SIRI_SKIP_OPERATORS", "webUET").split(","))
+SKIP_CATEGORIES = set(os.environ.get("SIRI_SKIP_CATEGORIES", "Bus").split(","))
+STATIONS_CSV = os.environ.get("STATIONS_CSV", "")
+KEEP_S = float(os.environ.get("KEEP_HOURS", "3")) * 3600
+COVERAGE_DAYS = int(os.environ.get("COVERAGE_DAYS", "14"))
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+PORT = int(os.environ.get("PORT", "8080"))
+SAVE_INTERVAL = 300
+FINISHED_AFTER_S = 900
+SAME_CALL_S = 3600
+SIRI_ID = re.compile(r"(\d+)-(.+?)-(\d+)-(\d{6})(?:_|$)")
+
+log = logging.getLogger("train_trips")
+stop_requested = threading.Event()
+
+
+def epoch(text):
+    return int(datetime.fromisoformat(text).timestamp()) if text else None
+
+
+def is_german(eva):
+    return len(eva) == 7 and eva.startswith("80")
+
+
+def new_stop(eva):
+    return {
+        "eva": eva,
+        "arr_planned": None,
+        "arr": None,
+        "arr_cancelled": False,
+        "dep_planned": None,
+        "dep": None,
+        "dep_cancelled": False,
+        "platform": None,
+        "platform_planned": None,
+    }
+
+
+def planned_time(stop):
+    return stop["dep_planned"] or stop["arr_planned"] or 0
+
+
+def best(stop, kind):
+    """Expected time of an arrival or departure, None if cancelled."""
+    if stop[f"{kind}_cancelled"]:
+        return None
+    return stop[kind] or stop[f"{kind}_planned"]
+
+
+def arrives(stop):
+    return best(stop, "arr") or best(stop, "dep")
+
+
+def departs(stop):
+    return best(stop, "dep") or best(stop, "arr")
+
+
+def last_time(trip):
+    times = [
+        t
+        for s in trip["stops"]
+        for t in (s["arr"], s["arr_planned"], s["dep"], s["dep_planned"])
+        if t
+    ]
+    return max(times, default=0)
+
+
+def find_stop(trip, eva, planned):
+    """The stop at a station; a second call there is a stop of its own."""
+    for stop in trip["stops"]:
+        if stop["eva"] == eva and any(
+            t and abs(t - planned) < SAME_CALL_S
+            for t in (stop["arr_planned"], stop["dep_planned"])
+        ):
+            return stop
+    stop = new_stop(eva)
+    trip["stops"].append(stop)
+    return stop
+
+
+def merge_route(route, entry, kind):
+    """Route as [eva, cancelled] per stop, extended by one board entry.
+
+    A departure lists the following stops, an arrival the previous ones,
+    nearest first.
+    """
+    eva = entry["evaNumber"]
+    info = entry["journeyInfo"]
+    here = next((i for i, (e, _) in enumerate(route) if e == eva), None)
+    via = [
+        [v["evaNumber"], bool(v.get("cancelled"))]
+        for v in entry["transport"].get("via") or []
+    ]
+    ends = [
+        [info[k]["evaNumber"], bool(info[k].get("cancelled"))]
+        for k in ("origin", "destination")
+    ]
+    if kind == "departures":
+        before = route[:here] if here is not None else ends[:1]
+        after = via + ends[1:]
+    else:
+        before = ends[:1] + via[::-1]
+        after = route[here + 1 :] if here is not None else ends[1:]
+    before = [r for r in before if r[0] != eva]
+    after = [r for r in after if r[0] != eva]
+    return before + [[eva, bool(entry.get("cancelled"))]] + after
+
+
+def numbers(refs):
+    return [str(r.get("journeyNumber")) for r in refs or []]
+
+
+class Trips:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.openboards = {}
+        self.siri = {}
+        self.names = {}
+        self.dhid_eva = {}
+        self.since = int(time.time())
+        self.board_ts = None
+        self.siri_ts = None
+        self.messages = 0
+
+    def load_stations(self, path):
+        with open(path, encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                evas = [e for e in (row.get("EVA") or "").split(";") if e]
+                for eva in evas:
+                    self.names[eva] = row["name"]
+                if evas:
+                    dhid = ":".join(
+                        row["id"].removeprefix("dhid:").split(":")[:3]
+                    )
+                    self.dhid_eva.setdefault(dhid, evas[0])
+
+    def add_board(self, kind, board):
+        ts = epoch(board.get("scrapeTs")) or int(time.time())
+        with self.lock:
+            self.messages += 1
+            self.board_ts = max(self.board_ts or 0, ts)
+            for place in board.get("stopPlaces") or []:
+                names = place.get("localizedNames") or [{}]
+                if names[0].get("name"):
+                    self.names[place["evaNumber"]] = names[0]["name"]
+            for entry in board.get(kind) or []:
+                self.add_entry(kind, entry, ts)
+
+    def add_entry(self, kind, entry, ts):
+        info = entry["journeyInfo"]
+        transport = entry["transport"]
+        start = epoch(info["scheduledStartTime"])
+        trip = self.openboards.setdefault(
+            entry["journeyId"],
+            {
+                "source": "openboards",
+                "number": str(info["headerJourneyNumber"]),
+                "operator": info["headerAdministrationId"],
+                "origin": info["origin"]["evaNumber"],
+                "start": start,
+                "partial": start < self.since,
+                "route": [],
+                "stops": [],
+                "seen": {},
+                "updated": 0,
+            },
+        )
+        eva = entry["evaNumber"]
+        seen_key = f"{kind}|{eva}|{entry['timeSchedule']}"
+        # Neighbouring stations repeat the entry on their own boards.
+        if ts < trip["seen"].get(seen_key, 0):
+            return
+        trip["seen"][seen_key] = ts
+        planned = epoch(entry["timeSchedule"])
+        stop = find_stop(trip, eva, planned)
+        side = "dep" if kind == "departures" else "arr"
+        stop[f"{side}_planned"] = planned
+        stop[side] = (
+            None
+            if entry.get("timeType") == "SCHEDULE"
+            else epoch(entry.get("time"))
+        )
+        stop[f"{side}_cancelled"] = bool(entry.get("cancelled"))
+        for field, key in (
+            ("platform", "platform"),
+            ("platform_planned", "platformSchedule"),
+        ):
+            stop[field] = (entry.get(key) or {}).get("name") or stop[field]
+        trip["stops"].sort(key=planned_time)
+        trip["route"] = merge_route(trip["route"], entry, kind)
+        if ts < trip["updated"]:
+            return
+        trip["updated"] = ts
+        trip["category"] = transport.get("category")
+        trip["line"] = (transport.get("line") or {}).get("name")
+        trip["destination"] = info["destination"]["evaNumber"]
+        trip["cancelled"] = bool(info.get("journeyCancelled"))
+        for field, key in (
+            ("coupled_with", "travelsWith"),
+            ("continues", "continuationFor"),
+            ("continued_by", "continuationBy"),
+        ):
+            if entry.get(key):
+                trip[field] = numbers(entry[key])
+
+    def eva(self, ref):
+        """EVA number of a SIRI stop, the reference itself if unknown."""
+        if not (ref or "").startswith("de:"):
+            return ref
+        return self.dhid_eva.get(":".join(ref.split(":")[:3]), ref)
+
+    def add_siri(self, ts, journeys):
+        trips = {}
+        for j in journeys:
+            match = SIRI_ID.match(j["id"] or "")
+            stops = []
+            for ref, _, arr_p, arr, dep_p, dep, platform, off in j["calls"]:
+                stop = new_stop(self.eva(ref))
+                stop.update(
+                    arr_planned=arr_p,
+                    arr=arr,
+                    arr_cancelled=bool(off),
+                    dep_planned=dep_p,
+                    dep=dep,
+                    dep_cancelled=bool(off),
+                    platform=platform,
+                )
+                stops.append(stop)
+            if not stops:
+                continue
+            # Added stops of a diversion are listed last.
+            stops.sort(key=planned_time)
+            trips[f"{j['date']}|{j['id']}"] = {
+                "source": "siri",
+                "number": match[1] if match else None,
+                "operator": (j["op"] or "").split("#")[0],
+                "origin": match[3] if match else stops[0]["eva"],
+                "start": planned_time(stops[0]),
+                "destination": stops[-1]["eva"],
+                "category": j["cat"],
+                "line": j["line"],
+                "cancelled": bool(j["cancel"]),
+                "stops": stops,
+                "updated": ts,
+            }
+        with self.lock:
+            self.siri.update(trips)
+            self.siri_ts = ts
+
+    def expire(self, now):
+        """Drop old trips, return the newly finished long-distance ones."""
+        finished = []
+        with self.lock:
+            for trips in (self.openboards, self.siri):
+                for key in [
+                    k for k, t in trips.items() if last_time(t) < now - KEEP_S
+                ]:
+                    del trips[key]
+            for trip in self.openboards.values():
+                if last_time(trip) < now - FINISHED_AFTER_S and not trip.get(
+                    "counted"
+                ):
+                    trip["counted"] = True
+                    if not trip["partial"] and not trip["cancelled"]:
+                        finished.append(coverage_record(trip))
+        return finished
+
+    def find(self, number=None, line=None, everything=False, now=None):
+        now = now or int(time.time())
+        found = []
+        with self.lock:
+            for trips in (self.openboards, self.siri):
+                for trip in trips.values():
+                    if number and trip["number"] != number:
+                        continue
+                    if line and (trip["line"] or "").lower() != line.lower():
+                        continue
+                    view = self.describe(trip, now)
+                    if number or everything or view["status"] == "running":
+                        found.append(view)
+        return sorted(found, key=lambda t: t["start"])
+
+    def describe(self, trip, now):
+        names = self.names
+        stops = []
+        for stop in trip["stops"]:
+            cancelled = all(
+                stop[f"{k}_cancelled"]
+                for k in ("arr", "dep")
+                if stop[f"{k}_planned"]
+            )
+            stops.append(
+                {
+                    "name": names.get(stop["eva"]),
+                    **stop,
+                    "cancelled": cancelled,
+                }
+            )
+        served = [s for s in stops if not s["cancelled"]]
+        passed = [s for s in served if arrives(s) <= now]
+        upcoming = [s for s in served if arrives(s) > now]
+        last = passed[-1] if passed else None
+        following = upcoming[0] if upcoming else None
+        at_stop = bool(last and following and now <= departs(last))
+        if trip["cancelled"] or not served:
+            status = "cancelled"
+        elif not passed or (at_stop and len(passed) == 1):
+            status = "planned"
+        elif following:
+            status = "running"
+        elif (
+            trip["source"] == "openboards"
+            and trip["destination"] != served[-1]["eva"]
+            and not is_german(trip["destination"])
+        ):
+            status = "abroad"
+        else:
+            status = "finished"
+        known = {s["eva"] for s in stops}
+        return {
+            **{k: v for k, v in trip.items() if k not in HIDDEN},
+            "origin_name": names.get(trip["origin"]),
+            "destination_name": names.get(trip["destination"]),
+            "status": status,
+            "at_stop": at_stop,
+            "last_stop": last and last["eva"],
+            "next_stop": following and following["eva"],
+            "delay": current_delay(last, following, at_stop),
+            "age": now - trip["updated"],
+            "stops": stops,
+            "stops_without_data": [
+                {"eva": eva, "name": names.get(eva)}
+                for eva, cancelled in trip.get("route", [])
+                if eva not in known and not cancelled
+            ],
+        }
+
+    def stats(self, now=None):
+        now = now or int(time.time())
+        result = {"since": self.since, "messages": self.messages}
+        with self.lock:
+            for name, trips, ts in (
+                ("openboards", self.openboards, self.board_ts),
+                ("siri", self.siri, self.siri_ts),
+            ):
+                states = Counter(
+                    self.describe(t, now)["status"] for t in trips.values()
+                )
+                result[name] = {
+                    "trips": len(trips),
+                    "age": ts and now - ts,
+                    **states,
+                }
+        return result
+
+    def save(self, path):
+        with self.lock:
+            text = json.dumps(
+                {
+                    "saved": int(time.time()),
+                    "trips": self.openboards,
+                    "names": self.names,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    def restore(self, path):
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except ValueError as exc:
+            log.warning("cannot read %s: %s", path, exc)
+            return
+        self.names.update(state["names"])
+        self.openboards = state["trips"]
+        # Boards reach 5 minutes back; a longer pause leaves gaps.
+        if self.since - state["saved"] > 300:
+            for trip in self.openboards.values():
+                trip["partial"] |= trip["start"] < self.since
+
+
+HIDDEN = {"stops", "seen", "route", "counted"}
+
+
+def current_delay(last, following, at_stop):
+    """Delay in seconds from the nearest real-time value, None without one."""
+    order = [(following, "arr"), (following, "dep")]
+    previous = [(last, "dep"), (last, "arr")]
+    order = previous[:1] + order + previous[1:] if at_stop else order + previous
+    for stop, kind in order:
+        if stop and stop[kind] and stop[f"{kind}_planned"]:
+            return stop[kind] - stop[f"{kind}_planned"]
+    return None
+
+
+def coverage_record(trip):
+    expected = {e for e, off in trip["route"] if not off and is_german(e)}
+    seen = {s["eva"] for s in trip["stops"]} & expected
+    live = {s["eva"] for s in trip["stops"] if s["arr"] or s["dep"]} & expected
+    return {
+        "date": f"{datetime.fromtimestamp(trip['start'], TZ):%Y-%m-%d}",
+        "category": trip["category"],
+        "number": trip["number"],
+        "expected": len(expected),
+        "seen": len(seen),
+        "realtime": len(live),
+        "missing": sorted(expected - seen),
+    }
+
+
+def write_coverage(records, now):
+    if records:
+        day = datetime.fromtimestamp(now, TZ)
+        path = DATA_DIR / f"train_coverage_{day:%Y%m%d}.jsonl"
+        with open(path, "a", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\n" for r in records)
+    for path in DATA_DIR.glob("train_coverage_*.jsonl"):
+        if path.stat().st_mtime < now - COVERAGE_DAYS * 86400:
+            path.unlink()
+
+
+def print_coverage():
+    totals = defaultdict(Counter)
+    missing = Counter()
+    for path in sorted(DATA_DIR.glob("train_coverage_*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            total = totals[record["category"]]
+            total["trips"] += 1
+            total["complete"] += record["seen"] == record["expected"]
+            for key in ("expected", "seen", "realtime"):
+                total[key] += record[key]
+            missing.update(record["missing"])
+    print(
+        f"{'category':<10}{'trips':>7}{'complete':>10}"
+        f"{'stops':>8}{'seen':>8}{'realtime':>10}"
+    )
+    for category, t in sorted(totals.items(), key=lambda x: -x[1]["trips"]):
+        stops = max(t["expected"], 1)
+        print(
+            f"{category:<10}{t['trips']:>7}"
+            f"{t['complete'] / t['trips']:>10.1%}{t['expected']:>8}"
+            f"{t['seen'] / stops:>8.1%}{t['realtime'] / stops:>10.1%}"
+        )
+    if missing:
+        top = ", ".join(f"{e}: {n}" for e, n in missing.most_common(15))
+        print(f"missing most often: {top}")
+
+
+def clock(ts):
+    return f"{datetime.fromtimestamp(ts, TZ):%H:%M}" if ts else "  –  "
+
+
+def minutes(delay):
+    return "no realtime" if delay is None else f"{round(delay / 60):+d} min"
+
+
+def title(train):
+    if train["source"] == "siri":
+        return f"{train['line']} ({train['number']})"
+    return f"{train['category']} {train['number']}"
+
+
+def print_train(train, with_stops):
+    name = lambda key: train[f"{key}_name"] or train[key]
+    stop_names = {s["eva"]: s["name"] or s["eva"] for s in train["stops"]}
+    place = ""
+    if train["status"] == "running":
+        where = f"{stop_names[train['last_stop']]}"
+        place = (
+            f", at {where}"
+            if train["at_stop"]
+            else f", {where} -> {stop_names[train['next_stop']]}"
+        )
+    print(
+        f"{title(train)} {name('origin')} {clock(train['start'])}"
+        f" -> {name('destination')}: {train['status']}{place},"
+        f" {minutes(train['delay'])} [{train['source']},"
+        f" {train['age'] // 60} min old]"
+    )
+    if not with_stops:
+        return
+    for s in train["stops"]:
+        columns = []
+        for kind in ("arr", "dep"):
+            planned = s[f"{kind}_planned"]
+            live = s[kind]
+            shift = (
+                f"{round((live - planned) / 60):+d}" if live and planned else ""
+            )
+            columns.append(f"{clock(planned)} {shift:<4}")
+        platform = s["platform"] or s["platform_planned"] or ""
+        note = "  cancelled" if s["cancelled"] else ""
+        print(
+            f"  {' '.join(columns)} {platform:>6}"
+            f"  {s['name'] or s['eva']}{note}"
+        )
+    without = [s["name"] or s["eva"] for s in train["stops_without_data"]]
+    if without:
+        print(f"  no data for: {', '.join(without)}")
+
+
+def query(text):
+    if text == "coverage":
+        print_coverage()
+        return
+    base = f"http://127.0.0.1:{PORT}"
+    if text == "stats":
+        url = f"{base}/stats"
+    else:
+        key = "number" if text.isdigit() else "line"
+        url = f"{base}/trains?{urllib.parse.urlencode({key: text})}"
+    with urllib.request.urlopen(url, timeout=30) as response:
+        result = json.load(response)
+    if text == "stats":
+        print(json.dumps(result, indent=1))
+        return
+    if not result["trains"]:
+        print("no train found")
+    for train in result["trains"]:
+        print_train(train, text.isdigit())
+
+
+def make_handler(trips):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            args = dict(urllib.parse.parse_qsl(url.query))
+            number, line = args.get("number"), args.get("line")
+            if url.path == "/stats":
+                self.reply(200, trips.stats())
+            elif url.path == "/trains" and (number or line):
+                found = trips.find(number, line, args.get("all") == "1")
+                self.reply(200, {"trains": found})
+            else:
+                self.reply(
+                    404, {"error": "use /trains?number=, ?line=, /stats"}
+                )
+
+        def reply(self, status, content):
+            body = json.dumps(content, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+def start_mqtt(trips):
+    def on_connect(client, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            log.error("MQTT connection refused: %s", reason_code)
+            return
+        client.subscribe("openboards/v1/#")
+        log.info("MQTT connected")
+
+    def on_disconnect(client, userdata, flags, reason_code, properties):
+        log.warning("MQTT disconnected: %s", reason_code)
+
+    def on_message(client, userdata, message):
+        try:
+            board = json.loads(brotli.decompress(message.payload))
+            trips.add_board(message.topic.rsplit("/", 1)[-1], board)
+        except (ValueError, KeyError, TypeError, brotli.error) as exc:
+            log.warning("%s: %r", message.topic, exc)
+
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_message = on_message
+    client.connect_async(MQTT_HOST, MQTT_PORT)
+    client.loop_start()
+    return client
+
+
+def is_train(head):
+    operator = (head.get("OperatorRef") or "").split("#")[0]
+    return (
+        operator not in SKIP_OPERATORS
+        and head.get("ProductCategoryRef") not in SKIP_CATEGORIES
+    )
+
+
+def poll_siri(trips):
+    state = {}
+    while not stop_requested.is_set():
+        try:
+            data = siri_logger.fetch(None, state)
+            if data:
+                ts, journeys = siri_logger.parse(data, is_train)
+                if ts and ts != trips.siri_ts:
+                    trips.add_siri(ts, journeys)
+                    log.info("SIRI: %d journeys", len(journeys))
+        except (
+            requests.RequestException,
+            OSError,
+            ValueError,
+            ET.ParseError,
+        ) as exc:
+            log.warning("SIRI poll failed: %s", exc)
+        stop_requested.wait(SIRI_INTERVAL)
+
+
+def serve():
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stop_requested.set())
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    state_file = DATA_DIR / "train_trips_state.json"
+    trips = Trips()
+    trips.restore(state_file)
+    if STATIONS_CSV:
+        trips.load_stations(STATIONS_CSV)
+    else:
+        log.warning("no STATIONS_CSV: stops of private operators stay DHIDs")
+    client = start_mqtt(trips) if MQTT_USER else None
+    if siri_logger.URL:
+        threading.Thread(target=poll_siri, args=(trips,), daemon=True).start()
+    server = ThreadingHTTPServer(("", PORT), make_handler(trips))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    saved = time.monotonic()
+    while not stop_requested.wait(30):
+        now = int(time.time())
+        write_coverage(trips.expire(now), now)
+        if time.monotonic() - saved >= SAVE_INTERVAL:
+            trips.save(state_file)
+            saved = time.monotonic()
+    if client:
+        client.disconnect()
+        client.loop_stop()
+    trips.save(state_file)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument(
+        "query", nargs="?", help="number, line, stats or coverage"
+    )
+    args = parser.parse_args()
+    if args.query:
+        query(args.query)
+    else:
+        serve()
+
+
+if __name__ == "__main__":
+    main()

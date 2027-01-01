@@ -1,0 +1,207 @@
+import sys
+from datetime import datetime, timedelta
+
+import pytest
+from conftest import ROOT, load
+
+pytest.importorskip("paho.mqtt")
+pytest.importorskip("brotli")
+
+T0 = datetime.fromisoformat("2027-01-01T20:00:00+01:00")
+NOW = int(T0.timestamp())
+A, B, C, D = "8000001", "8000002", "8000003", "8000004"
+
+
+@pytest.fixture
+def module(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "loggers"))
+    monkeypatch.delitem(sys.modules, "siri_logger", raising=False)
+    return load(
+        "loggers/train_trips.py",
+        "train_trips",
+        monkeypatch,
+        {"DATA_DIR": str(tmp_path)},
+    )
+
+
+@pytest.fixture
+def trips(module):
+    result = module.Trips()
+    result.since = NOW - 7200
+    return result
+
+
+def at(minutes):
+    return (T0 + timedelta(minutes=minutes)).isoformat()
+
+
+def entry(eva, planned, delay=0, via=(), time_type="PREVIEW", **extra):
+    info = {
+        "headerJourneyNumber": 1072,
+        "headerAdministrationId": "80",
+        "origin": {"evaNumber": A},
+        "destination": {"evaNumber": extra.pop("destination", D)},
+        "scheduledStartTime": at(-60),
+        "journeyCancelled": extra.pop("journeyCancelled", False),
+    }
+    return {
+        "evaNumber": eva,
+        "journeyId": "20270101-x",
+        "journeyInfo": info,
+        "timeSchedule": at(planned),
+        "time": at(planned + delay),
+        "timeType": time_type,
+        "platform": {"name": "3"},
+        "transport": {
+            "category": "ICE",
+            "via": [
+                v if isinstance(v, dict) else {"evaNumber": v} for v in via
+            ],
+        },
+        **extra,
+    }
+
+
+def add(trips, kind, *entries, ts=0):
+    trips.add_board(kind, {"scrapeTs": at(ts), kind: list(entries)})
+
+
+def add_regular(trips):
+    add(trips, "departures", entry(A, -60, 0, [B, C], "REAL"))
+    add(trips, "arrivals", entry(B, -10, 5, [], "REAL"))
+    add(trips, "departures", entry(B, -8, 5, [C], "REAL"))
+    add(trips, "arrivals", entry(C, 20, 7, [B]))
+    add(trips, "departures", entry(C, 22, 7, []))
+
+
+def test_boards_become_one_trip(trips):
+    add_regular(trips)
+    (train,) = trips.find(number="1072", now=NOW)
+    assert [s["eva"] for s in train["stops"]] == [A, B, C]
+    assert train["status"] == "running" and not train["at_stop"]
+    assert (train["last_stop"], train["next_stop"]) == (B, C)
+    assert train["delay"] == 7 * 60
+    assert [s["eva"] for s in train["stops_without_data"]] == [D]
+
+
+def test_arrivals_list_previous_stops_nearest_first(trips):
+    add(trips, "arrivals", entry(D, 40, 0, [C, B]))
+    (trip,) = trips.openboards.values()
+    assert [eva for eva, _ in trip["route"]] == [A, B, C, D]
+
+
+def test_train_at_a_stop(trips):
+    add_regular(trips)
+    (train,) = trips.find(number="1072", now=NOW - 4 * 60)
+    assert train["at_stop"] and train["last_stop"] == B
+    assert train["delay"] == 5 * 60
+
+
+def test_older_board_does_not_replace_newer_times(trips):
+    add(trips, "departures", entry(B, 10, 9), ts=0)
+    add(trips, "departures", entry(B, 10, 2), ts=-3)
+    (train,) = trips.find(number="1072", now=NOW)
+    assert train["delay"] == 9 * 60
+
+
+def test_schedule_is_no_realtime(trips):
+    add(trips, "departures", entry(B, 10, 0, time_type="SCHEDULE"))
+    (train,) = trips.find(number="1072", now=NOW)
+    assert train["delay"] is None
+
+
+def test_cancelled_stop_is_skipped(trips):
+    add_regular(trips)
+    add(trips, "arrivals", entry(C, 20, cancelled=True), ts=1)
+    add(trips, "departures", entry(C, 22, cancelled=True), ts=1)
+    add(trips, "arrivals", entry(D, 40, 3, [C, B]), ts=1)
+    (train,) = trips.find(number="1072", now=NOW)
+    assert train["next_stop"] == D
+    assert [s["cancelled"] for s in train["stops"]] == [
+        False,
+        False,
+        True,
+        False,
+    ]
+
+
+def test_early_terminus_keeps_its_arrival(trips):
+    add_regular(trips)
+    add(trips, "departures", entry(C, 22, cancelled=True), ts=1)
+    (train,) = trips.find(number="1072", now=NOW)
+    assert train["next_stop"] == C and not train["stops"][-1]["cancelled"]
+
+
+def test_trip_leaving_germany(trips):
+    add(trips, "departures", entry(A, -60, 0, [B], destination="8103000"))
+    add(trips, "departures", entry(B, -8, 0, [], destination="8103000"))
+    (train,) = trips.find(number="1072", now=NOW)
+    assert train["status"] == "abroad"
+
+
+def test_finished_trip_is_counted_once_and_then_dropped(module, trips):
+    add_regular(trips)
+    (record,) = trips.expire(NOW + 3600)
+    assert (record["expected"], record["seen"]) == (4, 3)
+    assert record["missing"] == [D]
+    assert trips.expire(NOW + 3700) == []
+    assert trips.find(number="1072", now=NOW + 3700)
+    trips.expire(NOW + 3600 + module.KEEP_S)
+    assert not trips.openboards
+
+
+def test_trip_started_before_the_service_is_not_counted(trips):
+    trips.since = NOW
+    add_regular(trips)
+    assert trips.expire(NOW + 3600) == []
+
+
+def test_state_survives_a_restart(module, trips, tmp_path):
+    add_regular(trips)
+    trips.save(tmp_path / "state.json")
+    other = module.Trips()
+    other.restore(tmp_path / "state.json")
+    assert other.find(number="1072", now=NOW) == trips.find(
+        number="1072", now=NOW
+    )
+
+
+def siri_journey(**extra):
+    calls = [
+        ["de:03454:8910:91:2", 1, None, None, NOW - 600, NOW - 300, "2", 0],
+        [C, 0, NOW + 1200, NOW + 1380, NOW + 1260, None, "1", 0],
+        # Added stop of a diversion, listed last
+        [B, 0, NOW + 600, NOW + 780, NOW + 660, None, "1", 0],
+    ]
+    return {
+        "id": "90294-W3-8000263-190500_x35__x33_ADD_x33__x35_DB",
+        "date": "2027-01-01",
+        "line": "RE15",
+        "cat": "WFB",
+        "op": "W3#!ADD!#DB",
+        "cancel": 0,
+        "calls": calls,
+        **extra,
+    }
+
+
+def test_siri_journey(trips):
+    trips.dhid_eva["de:03454:8910"] = "8003701"
+    trips.add_siri(NOW, [siri_journey()])
+    (train,) = trips.find(line="re15", now=NOW)
+    assert train["number"] == "90294" and train["operator"] == "W3"
+    assert train["origin"] == "8000263"
+    assert [s["eva"] for s in train["stops"]] == ["8003701", B, C]
+    assert train["next_stop"] == B and train["delay"] == 180
+
+
+def test_line_query_shows_running_trains_only(trips):
+    trips.add_siri(NOW, [siri_journey()])
+    assert trips.find(line="RE15", now=NOW - 3600) == []
+    assert trips.find(line="RE15", everything=True, now=NOW - 3600)
+
+
+def test_trams_and_buses_are_skipped(module):
+    assert not module.is_train({"OperatorRef": "webUET#!ADD!#DB"})
+    assert not module.is_train({"ProductCategoryRef": "Bus"})
+    assert module.is_train({"OperatorRef": "0S", "ProductCategoryRef": "S"})

@@ -120,7 +120,7 @@ def is_wanted(head):
     )
 
 
-def parse(data):
+def parse(data, wanted=is_wanted):
     """(response timestamp, wanted journeys)"""
     ts, journeys, near = None, [], []
     for _, el in ET.iterparse(io.BytesIO(data), events=("end",)):
@@ -129,7 +129,7 @@ def parse(data):
             ts = to_epoch(el.text)
         elif name == "EstimatedVehicleJourney":
             head = {local(c.tag): c.text for c in el if local(c.tag) in ("OperatorRef", "LineRef", "ProductCategoryRef", "PublishedLineName")}
-            if is_wanted(head):
+            if wanted(head):
                 journeys.append(parse_journey(el))
             elif head.get("ProductCategoryRef") in NEAR_CATEGORIES:
                 near.append(parse_journey(el))
