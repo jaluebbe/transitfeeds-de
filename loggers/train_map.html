@@ -82,6 +82,8 @@ const POLL_MS = 30000;
 const MOVE_MS = 1000;
 const STATIONS_MS = 60000;
 const DESTINATION_ZOOM = 10;
+const STACK_ZOOM = 10;
+const SAME_SPOT_PX = 2;
 const DELAYS = [
   [-Infinity, "#1f7a8c", "bis 2 min"],
   [3, "#e08e00", "3–9 min"],
@@ -95,6 +97,7 @@ let trains = [];
 let clockOffset = 0;
 let selected = null;
 let filter = null;
+let stacked = new Map();
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, text, className) => {
@@ -152,14 +155,47 @@ function visible(train) {
   return active.includes(train.group);
 }
 
+const pixels = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// Trains on the same spot, such as coupled ones, are stacked vertically as in
+// HVVMap, because zooming in cannot separate them.
+function stack(shown) {
+  stacked = new Map();
+  const zoom = map.getZoom();
+  if (zoom < STACK_ZOOM) return;
+  const { clientWidth, clientHeight } = map.getContainer();
+  const groups = [];
+  for (const train of shown) {
+    const point = map.project(position(train));
+    if (point.x < -50 || point.y < -50 || point.x > clientWidth + 50 || point.y > clientHeight + 50) continue;
+    const group = groups.find((g) => pixels(g.point, point) <= SAME_SPOT_PX);
+    if (group) group.trains.push(train);
+    else groups.push({ point, trains: [train] });
+  }
+  const order = ["long", "regional", "city"];
+  const row = Math.max(20, 3 * Math.min(8, 5 + (zoom - 9) * 0.75) + 3);
+  for (const group of groups.filter((g) => g.trains.length > 1)) {
+    group.trains.sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group)
+      || a.label.localeCompare(b.label, "de", { numeric: true }) || a.id.localeCompare(b.id));
+    group.trains.forEach((train, index) => {
+      const dy = (index - (group.trains.length - 1) / 2) * row;
+      stacked.set(train.id, map.unproject([group.point.x, group.point.y + dy]).toArray());
+    });
+  }
+}
+
+const drawnAt = (train) => stacked.get(train.id) || position(train);
+
 function draw() {
   const source = map.getSource("trains");
   if (!source) return;
+  const shown = trains.filter(visible);
+  stack(shown);
   source.setData({
     type: "FeatureCollection",
-    features: trains.filter(visible).map((t, index) => ({
+    features: shown.map((t, index) => ({
       type: "Feature",
-      geometry: { type: "Point", coordinates: position(t) },
+      geometry: { type: "Point", coordinates: drawnAt(t) },
       properties: {
         id: t.id, index, label: t.label, destination: t.destination, group: t.group, selected: t.id === selected,
         delay: t.delay === null ? -999 : minutes(t.delay),
@@ -272,21 +308,19 @@ async function show(id) {
   });
 }
 
-const pixels = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-
 // Nearest train to a point of the screen, the one in front if several are equally near.
 function trainAt(point, tolerance) {
   const box = [[point.x - tolerance, point.y - tolerance], [point.x + tolerance, point.y + tolerance]];
   const ids = new Set(map.queryRenderedFeatures(box, { layers: ["trains"] }).map((f) => f.properties.id));
   const found = [...ids].map((id) => trains.find((t) => t.id === id)).filter(Boolean);
-  const distance = (t) => Math.round(pixels(map.project(position(t)), point) / 3);
+  const distance = (t) => Math.round(pixels(map.project(drawnAt(t)), point) / 3);
   return found.sort((a, b) => distance(a) - distance(b))[0];
 }
 
 // Trains hidden below another one or nearly so, such as coupled trains.
-function trainsBeside(train) {
-  const place = map.project(position(train));
-  return trains.filter((t) => t.id !== train.id && visible(t) && pixels(map.project(position(t)), place) < 6).slice(0, 6);
+function trainsBeside(train, place = position) {
+  const point = map.project(place(train));
+  return trains.filter((t) => t.id !== train.id && visible(t) && pixels(map.project(place(t)), point) < 6).slice(0, 6);
 }
 
 function beside(train) {
@@ -441,9 +475,9 @@ map.on("load", () => {
     if (train.number && !train.label.endsWith(train.number)) node.append(el("span", `Zugnummer ${train.number}`));
     if (train.next) node.append(el("span", `Nächster Halt ${train.next}, ${clock(train.arrival)}`));
     node.append(el("span", withReasons(delayText(train.delay), train)));
-    const others = trainsBeside(train);
+    const others = trainsBeside(train, drawnAt);
     if (others.length) node.append(el("span", `Hier auch: ${others.map((t) => t.label).join(", ")}`));
-    popup.setLngLat(position(train)).setDOMContent(node).addTo(map);
+    popup.setLngLat(drawnAt(train)).setDOMContent(node).addTo(map);
   });
   map.on("mouseout", () => popup.remove());
   load();
@@ -451,6 +485,11 @@ map.on("load", () => {
   setInterval(load, POLL_MS);
   setInterval(loadStations, STATIONS_MS);
   setInterval(() => { if (!document.hidden) draw(); }, MOVE_MS);
+  // The stacks have a fixed size on the screen.
+  let pending = null;
+  const restack = () => { pending ??= setTimeout(() => { pending = null; if (stacked.size || map.getZoom() >= STACK_ZOOM) draw(); }, 100); };
+  map.on("zoom", restack);
+  map.on("rotate", restack);
 });
 </script>
 </body>
