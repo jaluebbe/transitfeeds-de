@@ -71,7 +71,7 @@
 const STYLE = "__MAP_STYLE__";
 const POLL_MS = 30000;
 const MOVE_MS = 1000;
-const STATIONS_MS = 600000;
+const STATIONS_MS = 60000;
 const DESTINATION_ZOOM = 10;
 const DELAYS = [
   [-Infinity, "#1f7a8c", "bis 2 min"],
@@ -266,6 +266,11 @@ $("search").onsubmit = (event) => {
 };
 
 map.on("load", () => {
+  for (const layer of map.getStyle().layers) {
+    if (JSON.stringify(layer.layout?.["text-field"] || "").includes("name")) {
+      map.setLayoutProperty(layer.id, "text-field", ["coalesce", ["get", "name:de"], ["get", "name"]]);
+    }
+  }
   const fonts = map.getStyle().layers.map((l) => l.layout?.["text-font"]).filter(Array.isArray);
   const font = fonts.find((f) => !/bold|italic/i.test(f[0])) || fonts[0];
   const bold = fonts.find((f) => /bold/i.test(f[0])) || font;
