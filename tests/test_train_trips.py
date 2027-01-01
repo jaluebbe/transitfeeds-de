@@ -15,7 +15,7 @@ A, B, C, D = "8000001", "8000002", "8000003", "8000004"
 @pytest.fixture
 def module(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "loggers"))
-    for name in ("siri_logger", "openboards_poll"):
+    for name in ("siri_logger", "openboards_poll", "forecast_log"):
         monkeypatch.delitem(sys.modules, name, raising=False)
     return load(
         "loggers/train_trips.py",

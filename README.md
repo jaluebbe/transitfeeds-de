@@ -21,6 +21,7 @@ other regions need their own.
 | `loggers/realtime_stops.py` | realtime per stop (line, station, planned departure) from the latest DELFI and SIRI snapshots |
 | `loggers/train_trips.py` | live state of all trains in Germany in memory, lookup by train number or line |
 | `loggers/openboards_poll.py` | OpenBoards requests for a list of stations, used by `train_trips.py` |
+| `loggers/forecast_log.py` | accuracy of the delay forecasts of OpenBoards, SIRI and GTI, used by `train_trips.py` |
 | `loggers/alerts_logger.py` | GTFS-RT service alerts as new/changed/gone events |
 | `loggers/openboards_logger.py` | DB OpenBoards departures of a few stations (raw responses) |
 | `stations/openstation_netex.py` | Download DB OpenStation NeTEx (all stations) as `stations.csv` |
@@ -124,6 +125,7 @@ docker compose exec train-trips python train_trips.py RE7       # running trains
 docker compose exec train-trips python train_trips.py stats
 docker compose exec train-trips python train_trips.py coverage
 docker compose exec train-trips python train_trips.py compare
+docker compose exec train-trips python train_trips.py forecasts
 ```
 
 With `OPENBOARDS_STATIONS` the regional trains at the stations of a region also
@@ -132,6 +134,13 @@ up to 15 stations; groups with too many trains are split, and stations without a
 train soon are asked every 5 or 15 minutes instead of every minute. `compare`
 shows how many trains are in both sources and how far their expected arrivals
 differ.
+
+`forecasts` tells which source is closer to the actual time 5, 10 and 20 minutes
+ahead, for the same arrivals and departures, next to the plain timetable. The
+actual time is the one DB reports (`REAL` in OpenBoards, recorded calls in SIRI).
+With `GTI_ARCHIVE` the departures HVVMap has archived from GTI are included; the
+file is only read, no GTI requests are made. The records are kept for
+`COVERAGE_DAYS`.
 
 The same as JSON: `/trains?number=1072`, `/trains?line=RE7`, `/stats` on port 8080.
 Trips are dropped `KEEP_HOURS` after their last stop and not archived. On disk

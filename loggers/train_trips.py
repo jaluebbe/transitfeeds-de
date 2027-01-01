@@ -17,6 +17,7 @@ Usage:
   python train_trips.py stats      state of the service
   python train_trips.py coverage   summary of the coverage files
   python train_trips.py compare    OpenBoards against SIRI for the same trains
+  python train_trips.py forecasts  forecasts against actual times, see forecast_log.py
 
 HTTP: /trains?number=1072, /trains?line=RE7[&all=1], /stats, /compare (times in epoch seconds)
 
@@ -27,13 +28,14 @@ Environment:
                    a column eva, e.g. of stations/filter_stations.py (default none)
   OPENBOARDS_TYPES      transport types to poll (default REGIONAL_TRAIN)
   OPENBOARDS_WINDOW     minutes to look ahead (default 120)
+  GTI_ARCHIVE      gti_live.sqlite of HVVMap, read only, for forecasts (default none)
   DB_CLIENT_ID, DB_API_KEY   DB API Marketplace credentials for these requests
   SIRI_URL, DELFI_CERT, DELFI_KEY   see siri_logger.py (empty SIRI_URL: no regional trains)
   SIRI_INTERVAL    seconds between SIRI polls (default 120)
   SIRI_SKIP_OPERATORS, SIRI_SKIP_CATEGORIES   not a train (default webUET and Bus)
   STATIONS_CSV     table of stations/openstation_netex.py: names, DHID to EVA number
   KEEP_HOURS       hours to keep a trip after its last stop (default 3)
-  COVERAGE_DAYS    days to keep the coverage files (default 14)
+  COVERAGE_DAYS    days to keep the coverage and forecast files (default 14)
   DATA_DIR, PORT   default /data, 8080
 """
 
@@ -59,6 +61,7 @@ import brotli
 import paho.mqtt.client as mqtt
 import requests
 
+import forecast_log
 import openboards_poll
 import siri_logger
 
@@ -76,6 +79,7 @@ OPENBOARDS_URL = os.environ.get(
 OPENBOARDS_STATIONS = os.environ.get("OPENBOARDS_STATIONS", "")
 OPENBOARDS_TYPES = os.environ.get("OPENBOARDS_TYPES", "REGIONAL_TRAIN")
 OPENBOARDS_WINDOW = int(os.environ.get("OPENBOARDS_WINDOW", "120"))
+GTI_ARCHIVE = os.environ.get("GTI_ARCHIVE", "")
 SIRI_INTERVAL = int(os.environ.get("SIRI_INTERVAL", "120"))
 SKIP_OPERATORS = set(os.environ.get("SIRI_SKIP_OPERATORS", "webUET").split(","))
 SKIP_CATEGORIES = set(os.environ.get("SIRI_SKIP_CATEGORIES", "Bus").split(","))
@@ -107,9 +111,11 @@ def new_stop(eva):
         "eva": eva,
         "arr_planned": None,
         "arr": None,
+        "arr_real": False,
         "arr_cancelled": False,
         "dep_planned": None,
         "dep": None,
+        "dep_real": False,
         "dep_cancelled": False,
         "platform": None,
         "platform_planned": None,
@@ -197,23 +203,23 @@ class Trips:
         self.siri = {}
         self.names = {}
         self.dhid_eva = {}
+        self.eva_dhid = {}
         self.since = int(time.time())
         self.board_ts = None
         self.siri_ts = None
         self.messages = 0
         self.poller = None
+        self.forecasts = None
 
     def load_stations(self, path):
         with open(path, encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 evas = [e for e in (row.get("EVA") or "").split(";") if e]
+                dhid = ":".join(row["id"].removeprefix("dhid:").split(":")[:3])
                 for eva in evas:
                     self.names[eva] = row["name"]
-                if evas:
-                    dhid = ":".join(
-                        row["id"].removeprefix("dhid:").split(":")[:3]
-                    )
-                    self.dhid_eva.setdefault(dhid, evas[0])
+                    self.eva_dhid[eva] = dhid
+                    self.dhid_eva.setdefault(dhid, eva)
 
     def add_board(self, kind, board):
         ts = epoch(board.get("scrapeTs")) or int(time.time())
@@ -261,6 +267,7 @@ class Trips:
             if entry.get("timeType") == "SCHEDULE"
             else epoch(entry.get("time"))
         )
+        stop[f"{side}_real"] = entry.get("timeType") == "REAL"
         stop[f"{side}_cancelled"] = bool(entry.get("cancelled"))
         for field, key in (
             ("platform", "platform"),
@@ -296,14 +303,16 @@ class Trips:
         for j in journeys:
             match = SIRI_ID.match(j["id"] or "")
             stops = []
-            for ref, _, arr_p, arr, dep_p, dep, platform, off in j["calls"]:
+            for ref, done, arr_p, arr, dep_p, dep, platform, off in j["calls"]:
                 stop = new_stop(self.eva(ref))
                 stop.update(
                     arr_planned=arr_p,
                     arr=arr,
+                    arr_real=bool(done),
                     arr_cancelled=bool(off),
                     dep_planned=dep_p,
                     dep=dep,
+                    dep_real=bool(done),
                     dep_cancelled=bool(off),
                     platform=platform,
                 )
@@ -328,6 +337,29 @@ class Trips:
         with self.lock:
             self.siri.update(trips)
             self.siri_ts = ts
+
+    def station(self, ref):
+        """DHID of a station given by EVA number or by the ID of a stop."""
+        if ref.startswith("de:"):
+            parts = ref.split(":")[:3]
+            return self.eva_dhid.get(parts[-1], ":".join(parts))
+        return self.eva_dhid.get(ref, ref)
+
+    def regional_pairs(self):
+        """(OpenBoards trip, same trip in SIRI or None) of regional trains."""
+        key = lambda t: (t["number"], t["operator"], t["origin"])
+        siri = defaultdict(list)
+        for trip in self.siri.values():
+            siri[key(trip)].append(trip)
+        for trip in self.openboards.values():
+            if trip.get("type") in LONG_DISTANCE:
+                continue
+            others = (
+                t
+                for t in siri[key(trip)]
+                if abs(t["start"] - trip["start"]) < 12 * 3600
+            )
+            yield trip, next(others, None)
 
     def expire(self, now):
         """Drop old trips, return the newly finished long-distance ones."""
@@ -431,6 +463,12 @@ class Trips:
         if self.poller:
             result["requests"] = self.poller.calls
             result["groups"] = len(self.poller.due)
+        if self.forecasts:
+            result["forecasts"] = {
+                "open": len(self.forecasts.events),
+                "gti_rows": self.forecasts.gti_rows,
+                "gti_matched": self.forecasts.gti_matched,
+            }
         with self.lock:
             for name, trips, ts in (
                 ("openboards", self.openboards, self.board_ts),
@@ -449,26 +487,12 @@ class Trips:
     def compare(self, now=None):
         """Expected arrivals at upcoming stops in OpenBoards and SIRI."""
         now = now or int(time.time())
-        key = lambda t: (t["number"], t["operator"], t["origin"])
         same, differences = 0, []
         missing = Counter()
         with self.lock:
-            siri = defaultdict(list)
-            for trip in self.siri.values():
-                siri[key(trip)].append(trip)
-            for trip in self.openboards.values():
-                if trip.get("type") in LONG_DISTANCE:
-                    continue
+            for trip, other in self.regional_pairs():
                 if self.describe(trip, now)["status"] != "running":
                     continue
-                other = next(
-                    (
-                        t
-                        for t in siri[key(trip)]
-                        if abs(t["start"] - trip["start"]) < 12 * 3600
-                    ),
-                    None,
-                )
                 if not other:
                     missing[trip["operator"]] += 1
                     continue
@@ -515,6 +539,8 @@ class Trips:
             return
         self.names.update(state["names"])
         self.openboards = state["trips"]
+        for trip in self.openboards.values():
+            trip["stops"] = [{**new_stop(s["eva"]), **s} for s in trip["stops"]]
         # Boards reach 5 minutes back; a longer pause leaves gaps.
         if self.since - state["saved"] > 300:
             for trip in self.openboards.values():
@@ -646,6 +672,9 @@ def print_train(train, with_stops):
 def query(text):
     if text == "coverage":
         print_coverage()
+        return
+    if text == "forecasts":
+        forecast_log.print_forecasts(DATA_DIR)
         return
     base = f"http://127.0.0.1:{PORT}"
     if text in ("stats", "compare"):
@@ -782,6 +811,12 @@ def serve():
         threading.Thread(
             target=trips.poller.run, args=(stop_requested,), daemon=True
         ).start()
+        trips.forecasts = forecast_log.ForecastLog(trips, DATA_DIR, GTI_ARCHIVE)
+        threading.Thread(
+            target=trips.forecasts.run,
+            args=(stop_requested, COVERAGE_DAYS),
+            daemon=True,
+        ).start()
     server = ThreadingHTTPServer(("", PORT), make_handler(trips))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     saved = time.monotonic()
@@ -802,7 +837,9 @@ def main():
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument(
-        "query", nargs="?", help="number, line, stats, coverage or compare"
+        "query",
+        nargs="?",
+        help="number, line, stats, coverage, compare or forecasts",
     )
     args = parser.parse_args()
     if args.query:
