@@ -39,6 +39,8 @@
   .passed { color: var(--soft); }
   .cancelled { text-decoration: line-through; color: var(--soft); }
   .late { color: #b3261e; font-weight: 600; }
+  .maplibregl-popup-content { padding: 7px 10px; font: 13px/1.4 system-ui, sans-serif; }
+  .maplibregl-popup-content b, .maplibregl-popup-content span { display: block; }
   @media (max-width: 640px) {
     #controls { width: auto; right: 10px; }
     #legend { display: none; }
@@ -70,6 +72,7 @@ const STYLE = "__MAP_STYLE__";
 const POLL_MS = 30000;
 const MOVE_MS = 1000;
 const STATIONS_MS = 600000;
+const DESTINATION_ZOOM = 10;
 const DELAYS = [
   [-Infinity, "#1f7a8c", "bis 2 min"],
   [3, "#e08e00", "3–9 min"],
@@ -118,6 +121,17 @@ function position(train) {
   return [x0 + (x1 - x0) * share, y0 + (y1 - y0) * share];
 }
 
+// Background of the train labels, as in HVVMap.
+function plate() {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 16;
+  const context = canvas.getContext("2d");
+  context.fillStyle = "rgba(255, 255, 255, 0.8)";
+  context.roundRect(0, 0, 16, 16, 4);
+  context.fill();
+  return context.getImageData(0, 0, 16, 16);
+}
+
 function visible(train) {
   const active = [...document.querySelectorAll("#groups input:checked")].map((i) => i.value);
   if (train.id === selected) return true;
@@ -134,7 +148,7 @@ function draw() {
       type: "Feature",
       geometry: { type: "Point", coordinates: position(t) },
       properties: {
-        id: t.id, label: t.label, group: t.group, selected: t.id === selected,
+        id: t.id, label: t.label, destination: t.destination, group: t.group, selected: t.id === selected,
         delay: t.delay === null ? -999 : minutes(t.delay),
       },
     })),
@@ -253,7 +267,7 @@ $("search").onsubmit = (event) => {
 
 map.on("load", () => {
   const fonts = map.getStyle().layers.map((l) => l.layout?.["text-font"]).filter(Array.isArray);
-  const font = fonts[0];
+  const font = fonts.find((f) => !/bold|italic/i.test(f[0])) || fonts[0];
   const bold = fonts.find((f) => /bold/i.test(f[0])) || font;
   // Station names as in HVVMap.
   const stationLabels = (id, source, options) => ({
@@ -288,9 +302,19 @@ map.on("load", () => {
       "circle-stroke-width": ["case", ["get", "selected"], 3, 1],
     } });
   if (font) {
+    map.addImage("plate", plate(), { pixelRatio: 2, stretchX: [[6, 10]], stretchY: [[6, 10]], content: [6, 2, 10, 14] });
+    const line = [["get", "label"], { "text-font": ["literal", bold] }];
+    const late = [["case", [">", ["get", "delay"], 0], ["concat", " +", ["get", "delay"]], ""],
+      { "text-font": ["literal", bold], "text-color": "#d32f2f" }];
+    const target = [["case", ["!=", ["get", "destination"], ""], ["concat", " ", ["get", "destination"]], ""], {}];
     map.addLayer({ id: "labels", type: "symbol", source: "trains", minzoom: 8,
-      layout: { "text-field": ["get", "label"], "text-font": font, "text-size": 12, "text-offset": [0, 1.1], "text-anchor": "top" },
-      paint: { "text-color": "#1c2733", "text-halo-color": "#fff", "text-halo-width": 1.5 } });
+      layout: {
+        "text-field": ["step", ["zoom"], ["format", ...line, ...late], DESTINATION_ZOOM, ["format", ...line, ...target, ...late]],
+        "text-font": font, "text-size": 10, "text-anchor": "left", "text-offset": [1.1, 0], "text-max-width": 50,
+        "icon-image": "plate", "icon-text-fit": "both",
+        "symbol-sort-key": ["case", ["get", "selected"], 0, ["==", ["get", "group"], "long"], 1, 2],
+      },
+      paint: { "text-color": "#000" } });
   }
   if (font) {
     // Above the train labels: these move and would make the names flicker.
@@ -302,9 +326,20 @@ map.on("load", () => {
     const hits = map.queryRenderedFeatures(box, { layers: ["trains"] });
     if (hits.length) select(hits[0].properties.id);
   });
+  const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 10, maxWidth: "280px" });
   map.on("mousemove", (event) => {
-    map.getCanvas().style.cursor = map.queryRenderedFeatures(event.point, { layers: ["trains"] }).length ? "pointer" : "";
+    const hit = map.queryRenderedFeatures(event.point, { layers: ["trains"] })[0];
+    map.getCanvas().style.cursor = hit ? "pointer" : "";
+    const train = hit && trains.find((t) => t.id === hit.properties.id);
+    if (!train) return popup.remove();
+    const node = el("div");
+    node.append(el("b", `${train.label}${train.destination ? ` nach ${train.destination}` : ""}`));
+    if (train.number && !train.label.endsWith(train.number)) node.append(el("span", `Zugnummer ${train.number}`));
+    if (train.next) node.append(el("span", `Nächster Halt ${train.next}, ${clock(train.arrival)}`));
+    node.append(el("span", delayText(train.delay)));
+    popup.setLngLat(position(train)).setDOMContent(node).addTo(map);
   });
+  map.on("mouseout", () => popup.remove());
   load();
   loadStations();
   setInterval(load, POLL_MS);

@@ -368,3 +368,15 @@ def test_stations_with_their_number_of_trains(placed):
     features = placed.stations()["features"]
     found = {f["properties"]["name"]: f["properties"] for f in features}
     assert found["B"]["trains"] == 2 and "A" not in found
+
+
+def test_destination_of_a_train(placed, module):
+    add_regular(placed)
+    placed.names[D] = "Münster(Westf)Hbf"
+    placed.names[C] = "Hamburg Hbf (S-Bahn)"
+    (train,) = placed.positions(NOW)["trains"]
+    assert train["destination"] == "Münster Hbf"
+
+    add(placed, "arrivals", entry(D, 40, cancelled=True), ts=1)
+    (train,) = placed.positions(NOW)["trains"]
+    assert train["destination"] == "Hamburg Hbf"

@@ -5,6 +5,7 @@ The browser moves it along, so every feature carries its stops and times.
 """
 
 import csv
+import re
 
 
 def load_coordinates(path):
@@ -78,6 +79,21 @@ def locate(stops, coordinates, now):
                 "delay": following[3],
             }
     return None
+
+
+def destination(trip):
+    """Last served stop, or the announced destination beyond the known stops."""
+    target = trip["destination"]
+    known = {s["eva"] for s in trip["stops"]}
+    served = timeline(trip["stops"])
+    if target in known and served:
+        return served[-1][0]
+    return target
+
+
+def short_name(name):
+    """Münster(Westf)Hbf -> Münster Hbf"""
+    return re.sub(r"\s*\([^)]*\)\s*", " ", name).strip()
 
 
 def group(trip, long_distance):

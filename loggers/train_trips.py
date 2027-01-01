@@ -459,10 +459,14 @@ class Trips:
                         "label": short_title(trip),
                         "number": trip["number"],
                         "line": trip["line"],
+                        "destination": train_map.short_name(
+                            self.names.get(train_map.destination(trip), "")
+                        ),
                         "group": train_map.group(trip, LONG_DISTANCE),
                         "section": [*section["from"], *section["to"]],
                         "departure": section["departure"],
                         "arrival": section["arrival"],
+                        "next": self.names.get(section["next"]),
                         "delay": section["delay"],
                     }
                 )
