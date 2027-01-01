@@ -33,6 +33,7 @@
   #detail h2 { flex: 1; margin: 0; font-size: 17px; }
   #detail p { margin: 2px 0 8px; color: var(--soft); }
   #detail .delay { color: var(--ink); font-weight: 600; }
+  .beside button { margin: 0 4px 4px 0; padding: 2px 8px; }
   .notices { list-style: none; margin: 0 0 10px; padding: 0; }
   .notices li { margin-bottom: 4px; padding: 5px 8px; border-left: 3px solid #93a0ad; background: #f3f6f8; font-size: 13px;
     overflow-wrap: anywhere; }
@@ -156,11 +157,11 @@ function draw() {
   if (!source) return;
   source.setData({
     type: "FeatureCollection",
-    features: trains.filter(visible).map((t) => ({
+    features: trains.filter(visible).map((t, index) => ({
       type: "Feature",
       geometry: { type: "Point", coordinates: position(t) },
       properties: {
-        id: t.id, label: t.label, destination: t.destination, group: t.group, selected: t.id === selected,
+        id: t.id, index, label: t.label, destination: t.destination, group: t.group, selected: t.id === selected,
         delay: t.delay === null ? -999 : minutes(t.delay),
       },
     })),
@@ -255,6 +256,7 @@ async function show(id) {
   $("detail").replaceChildren(header,
     el("p", `${name("origin")} – ${name("destination")}`),
     el("p", withReasons(train.cancelled ? "Fällt aus" : delayText(train.delay), train), "delay"),
+    ...beside({ ...train, id }),
     ...notices(train, opened),
     table,
     el("p", `Daten ${age < 1 ? "aktuell" : `${age} min alt`}`));
@@ -268,6 +270,37 @@ async function show(id) {
       ...places.map((s) => ({ type: "Feature", properties: { name: s.name || "" }, geometry: { type: "Point", coordinates: s.position } })),
     ],
   });
+}
+
+const pixels = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// Nearest train to a point of the screen, the one in front if several are equally near.
+function trainAt(point, tolerance) {
+  const box = [[point.x - tolerance, point.y - tolerance], [point.x + tolerance, point.y + tolerance]];
+  const ids = new Set(map.queryRenderedFeatures(box, { layers: ["trains"] }).map((f) => f.properties.id));
+  const found = [...ids].map((id) => trains.find((t) => t.id === id)).filter(Boolean);
+  const distance = (t) => Math.round(pixels(map.project(position(t)), point) / 3);
+  return found.sort((a, b) => distance(a) - distance(b))[0];
+}
+
+// Trains hidden below another one or nearly so, such as coupled trains.
+function trainsBeside(train) {
+  const place = map.project(position(train));
+  return trains.filter((t) => t.id !== train.id && visible(t) && pixels(map.project(position(t)), place) < 6).slice(0, 6);
+}
+
+function beside(train) {
+  const shown = trains.find((t) => t.id === train.id);
+  const others = shown ? trainsBeside(shown) : [];
+  if (!others.length) return [];
+  const coupled = others.every((t) => train.coupled_with?.includes(t.number));
+  const line = el("p", coupled ? "Gekoppelt mit " : "Hier auch: ", "beside");
+  for (const other of others) {
+    const button = el("button", other.label);
+    button.onclick = () => select(other.id);
+    line.append(button);
+  }
+  return [line];
 }
 
 function select(id) {
@@ -360,8 +393,11 @@ map.on("load", () => {
   map.addLayer({ id: "stops", type: "circle", source: "route", filter: ["==", ["geometry-type"], "Point"],
     paint: { ...dots, "circle-radius": 3 } });
   const size = (factor) => ["*", factor, ["match", ["get", "group"], "long", 1.5, 1]];
+  // Of trains on top of each other, the one in front is also the one with the label.
+  const rank = ["+", ["case", ["get", "selected"], 0, ["match", ["get", "group"], "long", 1, "regional", 2, 3]],
+    ["/", ["get", "index"], 1e5]];
   map.addLayer({ id: "trains", type: "circle", source: "trains",
-    layout: { "circle-sort-key": ["match", ["get", "group"], "long", 2, "regional", 1, 0] },
+    layout: { "circle-sort-key": ["-", 0, rank] },
     paint: {
       "circle-radius": ["interpolate", ["linear"], ["zoom"], 5, size(2.5), 9, size(5), 13, size(8)],
       "circle-color": ["case", ["==", ["get", "delay"], -999], NO_REALTIME,
@@ -380,7 +416,7 @@ map.on("load", () => {
         "text-field": ["step", ["zoom"], ["format", ...line, ...late], DESTINATION_ZOOM, ["format", ...line, ...target, ...late]],
         "text-font": font, "text-size": 10, "text-anchor": "left", "text-offset": [1.1, 0], "text-max-width": 50,
         "icon-image": "plate", "icon-text-fit": "both",
-        "symbol-sort-key": ["case", ["get", "selected"], 0, ["==", ["get", "group"], "long"], 1, 2],
+        "symbol-sort-key": rank,
       },
       paint: { "text-color": "#000" } });
   }
@@ -391,22 +427,22 @@ map.on("load", () => {
     map.addLayer(stationLabels("stop-names", "route", { filter: ["==", ["geometry-type"], "Point"] }));
   }
   map.on("click", (event) => {
-    const box = [[event.point.x - 8, event.point.y - 8], [event.point.x + 8, event.point.y + 8]];
-    const hits = map.queryRenderedFeatures(box, { layers: ["trains"] });
-    if (hits.length) select(hits[0].properties.id);
+    const train = trainAt(event.point, 8);
+    if (train) select(train.id);
     else if (selected) close();
   });
   const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 10, maxWidth: "280px" });
   map.on("mousemove", (event) => {
-    const hit = map.queryRenderedFeatures(event.point, { layers: ["trains"] })[0];
-    map.getCanvas().style.cursor = hit ? "pointer" : "";
-    const train = hit && trains.find((t) => t.id === hit.properties.id);
+    const train = trainAt(event.point, 0);
+    map.getCanvas().style.cursor = train ? "pointer" : "";
     if (!train) return popup.remove();
     const node = el("div");
     node.append(el("b", `${train.label}${train.destination ? ` nach ${train.destination}` : ""}`));
     if (train.number && !train.label.endsWith(train.number)) node.append(el("span", `Zugnummer ${train.number}`));
     if (train.next) node.append(el("span", `Nächster Halt ${train.next}, ${clock(train.arrival)}`));
     node.append(el("span", withReasons(delayText(train.delay), train)));
+    const others = trainsBeside(train);
+    if (others.length) node.append(el("span", `Hier auch: ${others.map((t) => t.label).join(", ")}`));
     popup.setLngLat(position(train)).setDOMContent(node).addTo(map);
   });
   map.on("mouseout", () => popup.remove());
