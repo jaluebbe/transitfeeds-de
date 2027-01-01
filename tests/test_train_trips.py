@@ -20,7 +20,9 @@ def module(monkeypatch, tmp_path):
         "siri_logger",
         "openboards_poll",
         "forecast_log",
+        "train_cache",
         "train_map",
+        "train_view",
         "stop_places",
         "realtime_stops",
     ):
@@ -264,6 +266,14 @@ def placed(trips):
     return trips
 
 
+def shown(trips, key):
+    view = trips.views()[key]
+    data = sys.modules["train_view"].record(
+        view, trips.names, trips.coordinates
+    )
+    return sys.modules["train_view"].detail(data, NOW)
+
+
 def test_position_between_two_stops(placed):
     add_regular(placed)
     result = placed.positions(NOW)
@@ -273,7 +283,7 @@ def test_position_between_two_stops(placed):
     assert train["departure"] == NOW - 3 * 60
     assert train["arrival"] == NOW + 27 * 60
     assert train["delay"] == 7 * 60
-    detail = placed.train(train["id"], NOW)
+    detail = shown(placed, train["id"])
     assert detail["stops"][0]["position"] == (8.0, 52.0)
 
 
@@ -295,7 +305,7 @@ def test_train_of_both_sources_is_shown_once_with_newer_times(placed):
     placed.add_siri(NOW, [siri_journey()])
     (train,) = placed.positions(NOW)["trains"]
     assert train["label"] == "RE15" and train["group"] == "regional"
-    stops = placed.train(train["id"], NOW)["stops"]
+    stops = shown(placed, train["id"])["stops"]
     assert [s["eva"] for s in stops] == ["8003701", B, C]
     assert stops[2]["arr"] - stops[2]["arr_planned"] == 360
 

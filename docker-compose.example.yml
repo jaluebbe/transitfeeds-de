@@ -81,9 +81,8 @@ services:
       - ./data/openstation:/in/openstation:ro  # stations.csv
       - ./data/gtfs:/in/gtfs:ro  # station table from scripts/daily.sh
       - ./data/trains:/data
-    ports:
-      - "127.0.0.1:8085:8080"
     environment:
+      REDIS_HOST: train-redis
       OPENBOARDS_MQTT_USER: ${OPENBOARDS_MQTT_USER}
       OPENBOARDS_MQTT_PASSWORD: ${OPENBOARDS_MQTT_PASSWORD}
       SIRI_URL: ${SIRI_SPNV_URL}
@@ -95,6 +94,21 @@ services:
       OPENBOARDS_STATIONS: /in/gtfs/stations_hamburg.csv  # regional trains around Hamburg
       DB_CLIENT_ID: ${DB_CLIENT_ID}
       DB_API_KEY: ${DB_API_KEY}
+
+  train-web:  # map and lookups, reads from train-redis only
+    image: transitfeeds-logger
+    restart: unless-stopped
+    command: ["python", "-u", "train_web.py"]
+    ports:
+      - "127.0.0.1:8085:8080"
+    environment:
+      REDIS_HOST: train-redis
+
+  train-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no",
+              "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
 
   alerts-logger:
     <<: *logger

@@ -3,3 +3,4 @@ gtfs-realtime-bindings
 tzdata
 paho-mqtt>=2
 brotli
+redis>=5

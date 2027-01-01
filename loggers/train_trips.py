@@ -20,7 +20,9 @@ Usage:
   python train_trips.py compare    OpenBoards against SIRI for the same trains
   python train_trips.py forecasts  forecasts against actual times, see forecast_log.py
 
-HTTP: / is a map (needs STATION_COORDS), /trains?number=1072, /trains?line=RE7[&all=1], /stats, /compare (times in epoch seconds)
+HTTP, for diagnosis only: /trains?number=1072, /trains?line=RE7[&all=1], /stats,
+/compare, /unknown (times in epoch seconds). The map and lookups for users are
+served by train_web.py from Redis.
 
 Environment:
   OPENBOARDS_MQTT_USER, OPENBOARDS_MQTT_PASSWORD   broker login (empty: no long-distance trains)
@@ -38,7 +40,7 @@ Environment:
   STATION_COORDS   table with eva, lat, lon for the map (default none)
   DELFI_GTFS       nationwide DELFI timetable, e.g. /gtfs/delfi_gtfs_*.zip (the newest
                    is used), for stops missing in these tables (default none)
-  MAP_STYLE        MapLibre style of the background map (default OpenFreeMap Positron)
+  REDIS_HOST, REDIS_DB   Redis that gets the data for train_web.py (default none, 0)
   KEEP_HOURS       hours to keep a trip after its last stop (default 3)
   COVERAGE_DAYS    days to keep the coverage and forecast files (default 14)
   DATA_DIR, PORT   default /data, 8080
@@ -46,7 +48,6 @@ Environment:
 
 import argparse
 import csv
-import gzip
 import json
 import logging
 import os
@@ -72,7 +73,16 @@ import forecast_log
 import openboards_poll
 import siri_logger
 import stop_places
+import train_cache
 import train_map
+from train_view import (
+    LONG_DISTANCE,
+    describe,
+    planned_time,
+    record,
+    short_title,
+    title,
+)
 
 TZ = ZoneInfo("Europe/Berlin")
 MQTT_HOST = os.environ.get(
@@ -95,9 +105,7 @@ SKIP_CATEGORIES = set(os.environ.get("SIRI_SKIP_CATEGORIES", "Bus").split(","))
 STATIONS_CSV = os.environ.get("STATIONS_CSV", "")
 STATION_COORDS = os.environ.get("STATION_COORDS", "")
 DELFI_GTFS = os.environ.get("DELFI_GTFS", "")
-MAP_STYLE = os.environ.get(
-    "MAP_STYLE", "https://tiles.openfreemap.org/styles/positron"
-)
+REDIS_HOST = os.environ.get("REDIS_HOST", "")
 KEEP_S = float(os.environ.get("KEEP_HOURS", "3")) * 3600
 COVERAGE_DAYS = int(os.environ.get("COVERAGE_DAYS", "14"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -105,7 +113,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 SAVE_INTERVAL = 300
 FINISHED_AFTER_S = 900
 SAME_CALL_S = 3600
-LONG_DISTANCE = {"HIGH_SPEED_TRAIN", "INTERCITY_TRAIN", "INTER_REGIONAL_TRAIN"}
+BATCH = 200
 SIRI_ID = re.compile(r"(\d+)-(.+?)-(\d+)-(\d{6})(?:_|$)")
 
 log = logging.getLogger("train_trips")
@@ -134,25 +142,6 @@ def new_stop(eva):
         "platform": None,
         "platform_planned": None,
     }
-
-
-def planned_time(stop):
-    return stop["dep_planned"] or stop["arr_planned"] or 0
-
-
-def best(stop, kind):
-    """Expected time of an arrival or departure, None if cancelled."""
-    if stop[f"{kind}_cancelled"]:
-        return None
-    return stop[kind] or stop[f"{kind}_planned"]
-
-
-def arrives(stop):
-    return best(stop, "arr") or best(stop, "dep")
-
-
-def departs(stop):
-    return best(stop, "dep") or best(stop, "arr")
 
 
 def last_time(trip):
@@ -314,6 +303,7 @@ class Trips:
         if ts < trip["seen"].get(seen_key, 0):
             return
         trip["seen"][seen_key] = ts
+        trip["revision"] = trip.get("revision", 0) + 1
         planned = epoch(entry["timeSchedule"])
         stop = find_stop(trip, eva, planned)
         side = "dep" if kind == "departures" else "arr"
@@ -428,7 +418,13 @@ class Trips:
             if other:
                 paired.add(id(other))
                 stops = train_map.merge_stops(other["stops"], trip["stops"])
-                trip = {**trip, "stops": stops, "route": []}
+                revision = [trip.get("revision"), other["updated"]]
+                trip = {
+                    **trip,
+                    "stops": stops,
+                    "route": [],
+                    "revision": revision,
+                }
             result[f"{trip['operator']}-{trip['number']}-{trip['start']}"] = (
                 trip
             )
@@ -440,6 +436,49 @@ class Trips:
                 result.setdefault(key, trip)
         return result
 
+    def changed(self, published):
+        """Records of the trips that differ from the published versions.
+
+        Yields lists of (ID, version, number, line, last time, JSON of the
+        record); the lock is free in between.
+        """
+        with self.lock:
+            views = self.views()
+            versions = {
+                key: (
+                    trip["source"],
+                    trip.get("revision"),
+                    trip["updated"],
+                    sum(
+                        (s["eva"] in self.names)
+                        + (s["eva"] in self.coordinates)
+                        for s in trip["stops"]
+                    ),
+                )
+                for key, trip in views.items()
+            }
+        for key in published.keys() - versions.keys():
+            del published[key]
+        keys = [k for k, v in versions.items() if published.get(k) != v]
+        for i in range(0, len(keys), BATCH):
+            with self.lock:
+                batch = [
+                    (
+                        key,
+                        versions[key],
+                        views[key]["number"],
+                        views[key]["line"],
+                        last_time(views[key]),
+                        json.dumps(
+                            record(views[key], self.names, self.coordinates),
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                    )
+                    for key in keys[i : i + BATCH]
+                ]
+            yield batch
+
     def positions(self, now=None):
         now = now or int(time.time())
         trains = []
@@ -450,7 +489,7 @@ class Trips:
                     continue
                 section = train_map.locate(trip["stops"], self.coordinates, now)
                 if not section:
-                    status = self.describe(trip, now)["status"]
+                    status = describe(trip, self.names, now)["status"]
                     unknown += status == "running"
                     continue
                 trains.append(
@@ -502,18 +541,6 @@ class Trips:
                 ],
             }
 
-    def train(self, key, now=None):
-        now = now or int(time.time())
-        with self.lock:
-            trip = self.views().get(key)
-            if not trip:
-                return None
-            view = self.describe(trip, now)
-        view["label"] = title(trip)
-        for stop in view["stops"]:
-            stop["position"] = self.coordinates.get(stop["eva"])
-        return view
-
     def expire(self, now):
         """Drop old trips, return the newly finished long-distance ones."""
         finished = []
@@ -546,69 +573,10 @@ class Trips:
                         continue
                     if line and (trip["line"] or "").lower() != line.lower():
                         continue
-                    view = self.describe(trip, now)
+                    view = describe(trip, self.names, now)
                     if number or everything or view["status"] == "running":
                         found.append(view)
         return sorted(found, key=lambda t: t["start"])
-
-    def describe(self, trip, now):
-        names = self.names
-        stops = []
-        for stop in trip["stops"]:
-            cancelled = all(
-                stop[f"{k}_cancelled"]
-                for k in ("arr", "dep")
-                if stop[f"{k}_planned"]
-            )
-            stops.append(
-                {
-                    "name": names.get(stop["eva"]),
-                    **stop,
-                    "cancelled": cancelled,
-                }
-            )
-        served = [s for s in stops if not s["cancelled"]]
-        passed = [s for s in served if arrives(s) <= now]
-        upcoming = [s for s in served if arrives(s) > now]
-        last = passed[-1] if passed else None
-        following = upcoming[0] if upcoming else None
-        at_stop = bool(last and following and now <= departs(last))
-        # Boards reach 5 minutes back: the stops before may be unknown.
-        under_way = (
-            not passed
-            and trip["start"] <= now
-            and trip["origin"] not in {s["eva"] for s in stops}
-        )
-        if trip["cancelled"] or not served:
-            status = "cancelled"
-        elif under_way:
-            status = "running"
-        elif not passed or (at_stop and len(passed) == 1):
-            status = "planned"
-        elif following:
-            status = "running"
-        elif trip["destination"] not in {s["eva"] for s in stops}:
-            status = "beyond"  # the known stops
-        else:
-            status = "finished"
-        known = {s["eva"] for s in stops}
-        return {
-            **{k: v for k, v in trip.items() if k not in HIDDEN},
-            "origin_name": names.get(trip["origin"]),
-            "destination_name": names.get(trip["destination"]),
-            "status": status,
-            "at_stop": at_stop,
-            "last_stop": last and last["eva"],
-            "next_stop": following and following["eva"],
-            "delay": current_delay(last, following, at_stop),
-            "age": now - trip["updated"],
-            "stops": stops,
-            "stops_without_data": [
-                {"eva": eva, "name": names.get(eva)}
-                for eva, cancelled in trip.get("route", [])
-                if eva not in known and not cancelled
-            ],
-        }
 
     def stats(self, now=None):
         now = now or int(time.time())
@@ -628,7 +596,8 @@ class Trips:
                 ("siri", self.siri, self.siri_ts),
             ):
                 states = Counter(
-                    self.describe(t, now)["status"] for t in trips.values()
+                    describe(t, self.names, now)["status"]
+                    for t in trips.values()
                 )
                 result[name] = {
                     "trips": len(trips),
@@ -644,7 +613,7 @@ class Trips:
         missing = Counter()
         with self.lock:
             for trip, other in self.regional_pairs():
-                if self.describe(trip, now)["status"] != "running":
+                if describe(trip, self.names, now)["status"] != "running":
                     continue
                 if not other:
                     missing[trip["operator"]] += 1
@@ -698,20 +667,6 @@ class Trips:
         if self.since - state["saved"] > 300:
             for trip in self.openboards.values():
                 trip["partial"] |= trip["start"] < self.since
-
-
-HIDDEN = {"stops", "seen", "route", "counted"}
-
-
-def current_delay(last, following, at_stop):
-    """Delay in seconds from the nearest real-time value, None without one."""
-    order = [(following, "arr"), (following, "dep")]
-    previous = [(last, "dep"), (last, "arr")]
-    order = previous[:1] + order + previous[1:] if at_stop else order + previous
-    for stop, kind in order:
-        if stop and stop[kind] and stop[f"{kind}_planned"]:
-            return stop[kind] - stop[f"{kind}_planned"]
-    return None
 
 
 def coverage_record(trip):
@@ -774,18 +729,6 @@ def clock(ts):
 
 def minutes(delay):
     return "no realtime" if delay is None else f"{round(delay / 60):+d} min"
-
-
-def title(train):
-    if train["line"] and train.get("type") not in LONG_DISTANCE:
-        return f"{train['line']} ({train['number']})"
-    return f"{train['category']} {train['number']}"
-
-
-def short_title(trip):
-    if trip["line"] and trip.get("type") not in LONG_DISTANCE:
-        return trip["line"]
-    return title(trip)
 
 
 def print_train(train, with_stops):
@@ -861,9 +804,6 @@ def query(text):
 
 
 def make_handler(trips):
-    page = Path(__file__).with_name("train_map.html").read_text("utf-8")
-    page = page.replace("__MAP_STYLE__", MAP_STYLE).encode()
-
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             url = urllib.parse.urlsplit(self.path)
@@ -871,15 +811,6 @@ def make_handler(trips):
             number, line = args.get("number"), args.get("line")
             if url.path == "/stats":
                 self.reply(200, trips.stats())
-            elif url.path == "/" and trips.coordinates:
-                self.send(200, page, "text/html")
-            elif url.path == "/positions":
-                self.reply(200, trips.positions())
-            elif url.path == "/stations":
-                self.reply(200, trips.stations())
-            elif url.path == "/train":
-                train = trips.train(args.get("id"))
-                self.reply(*((200, train) if train else (404, {})))
             elif url.path == "/unknown":
                 self.reply(200, trips.unknown_stops())
             elif url.path == "/compare":
@@ -894,15 +825,8 @@ def make_handler(trips):
 
         def reply(self, status, content):
             body = json.dumps(content, ensure_ascii=False).encode()
-            self.send(status, body, "application/json")
-
-        def send(self, status, body, content_type):
             self.send_response(status)
-            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            if "gzip" in self.headers.get("Accept-Encoding", ""):
-                body = gzip.compress(body, 5)
-                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1020,6 +944,15 @@ def serve():
             args=(stop_requested, COVERAGE_DAYS),
             daemon=True,
         ).start()
+    if REDIS_HOST:
+        publisher = train_cache.Publisher(
+            trips, train_cache.connect(REDIS_HOST), KEEP_S
+        )
+        threading.Thread(
+            target=publisher.run, args=(stop_requested,), daemon=True
+        ).start()
+    else:
+        log.warning("no REDIS_HOST: nothing to show for train_web.py")
     server = ThreadingHTTPServer(("", PORT), make_handler(trips))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     saved = time.monotonic()

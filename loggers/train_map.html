@@ -158,9 +158,16 @@ function draw() {
 async function load() {
   try {
     const response = await fetch("positions");
+    if (response.status === 503) {
+      trains = [];
+      draw();
+      $("status").textContent = "Zurzeit keine aktuellen Zugdaten.";
+      return;
+    }
     if (!response.ok) throw new Error(response.status);
     const data = await response.json();
-    clockOffset = data.now - Date.now() / 1000;
+    // The data is some seconds old, the header tells the time of the server.
+    clockOffset = (Date.parse(response.headers.get("Date")) || Date.now()) / 1000 - Date.now() / 1000;
     trains = data.trains;
     for (const input of document.querySelectorAll("#groups input")) {
       input.parentNode.querySelector("output").textContent = trains.filter((t) => t.group === input.value).length;

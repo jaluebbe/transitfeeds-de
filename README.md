@@ -22,7 +22,9 @@ other regions need their own.
 | `loggers/train_trips.py` | live state of all trains in Germany in memory, lookup by train number or line |
 | `loggers/openboards_poll.py` | OpenBoards requests for a list of stations, used by `train_trips.py` |
 | `loggers/forecast_log.py` | accuracy of the delay forecasts of OpenBoards, SIRI and GTI, used by `train_trips.py` |
-| `loggers/train_map.py`, `train_map.html` | map of the running trains, served by `train_trips.py` |
+| `loggers/train_web.py` | map and lookups for users, served from Redis without requests of its own |
+| `loggers/train_cache.py`, `train_view.py` | current state in Redis and its presentation, used by `train_trips.py` and `train_web.py` |
+| `loggers/train_map.py`, `train_map.html` | estimated positions of the running trains and the map page |
 | `loggers/stop_places.py` | names and coordinates of stops from the nationwide timetable, used by `train_trips.py` |
 | `loggers/alerts_logger.py` | GTFS-RT service alerts as new/changed/gone events |
 | `loggers/openboards_logger.py` | DB OpenBoards departures of a few stations (raw responses) |
@@ -144,8 +146,13 @@ With `GTI_ARCHIVE` the departures HVVMap has archived from GTI are included; the
 file is only read, no GTI requests are made. The records are kept for
 `COVERAGE_DAYS`.
 
-With `STATION_COORDS` (a table with `eva`, `lat`, `lon`) the service shows a map of
-all running trains at `/`. Positions are estimated: on the straight line between
+`train_web.py` is a separate process for users. `train_trips.py` writes the current
+state to Redis (`REDIS_HOST`), the map data every 10 seconds and the trips when they
+change; `train_web.py` only reads it. So the number of users does not matter to the
+data sources or the collector. All keys expire, Redis needs no persistence.
+
+With `STATION_COORDS` (a table with `eva`, `lat`, `lon`) for the collector, the web
+server shows a map of all running trains at `/`. Positions are estimated: on the straight line between
 two stops, by the time passed. A train without real-time data at a stop keeps the
 delay of the stop before. `MAP_STYLE` sets another background map. Stops of
 private operators missing in the DB tables are looked up in the nationwide DELFI
@@ -153,7 +160,8 @@ timetable (`DELFI_GTFS`); `train_trips.py unknown` lists the rest. The example
 publishes the port on localhost only; reach it with an SSH tunnel:
 `ssh -L 8085:127.0.0.1:8085 user@server`, then http://localhost:8085/.
 
-The same as JSON: `/trains?number=1072`, `/trains?line=RE7`, `/stats` on port 8080.
+The same as JSON: `/trains?number=1072`, `/trains?line=RE7`. Diagnosis (`/stats`,
+`/compare`, `/unknown`) is only available on port 8080 of the collector.
 Trips are dropped `KEEP_HOURS` after their last stop and not archived. On disk
 there is only the state of the long-distance trips (a few MB, overwritten) and
 one short line per finished long-distance trip with its expected and seen stops,
