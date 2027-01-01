@@ -2,7 +2,9 @@
 
 Writes one JSON line per feed snapshot to DATA_DIR/trips_YYYYMMDD.jsonl.gz (UTC day)
 and one line per added/cancelled trip or trip with skipped stops to
-DATA_DIR/events_YYYYMMDD.jsonl.gz.
+DATA_DIR/events_YYYYMMDD.jsonl.gz. DATA_DIR/latest.json holds the latest snapshot,
+replaced in one step so readers never see half a file.
+Polls with If-None-Match / If-Modified-Since: an unchanged feed is not downloaded again.
 
 Environment:
   DELFI_URL        feed URL (required, e.g. the Mobilithek subscription URL)
@@ -45,14 +47,25 @@ log = logging.getLogger("delfi_logger")
 stop_requested = False
 
 
-def fetch(path=None):
+def fetch(path=None, state=None):
+    """The feed, or None if the server reports it unchanged (304)."""
     feed = gtfs_realtime_pb2.FeedMessage()
     if path:
         feed.ParseFromString(Path(path).read_bytes())
-    else:
-        r = requests.get(URL, cert=CERT, timeout=60)
-        r.raise_for_status()
-        feed.ParseFromString(r.content)
+        return feed
+    state = state if state is not None else {}
+    headers = {}
+    if state.get("etag"):
+        headers["If-None-Match"] = state["etag"]
+    if state.get("modified"):
+        headers["If-Modified-Since"] = state["modified"]
+    r = requests.get(URL, cert=CERT, headers=headers, timeout=60)
+    if r.status_code == 304:
+        return None
+    r.raise_for_status()
+    state["etag"] = r.headers.get("ETag")
+    state["modified"] = r.headers.get("Last-Modified")
+    feed.ParseFromString(r.content)
     return feed
 
 
@@ -108,6 +121,13 @@ def extract(feed, route_ids):
     ]
 
 
+def replace_file(name, text):
+    """Replace DATA_DIR/name in one step, so readers never see half a file."""
+    tmp = DATA_DIR / f"{name}.tmp"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, DATA_DIR / name)
+
+
 def write_snapshot(feed_ts, trips):
     day = datetime.fromtimestamp(feed_ts, timezone.utc).strftime("%Y%m%d")
     line = json.dumps({"ts": feed_ts, "fetched": int(time.time()), "trips": trips},
@@ -115,6 +135,7 @@ def write_snapshot(feed_ts, trips):
     # Each append is a separate gzip member; gzip readers concatenate them.
     with gzip.open(DATA_DIR / f"trips_{day}.jsonl.gz", "at", encoding="utf-8") as f:
         f.write(line + "\n")
+    replace_file("latest.json", line)
 
 
 # A finished trip stays in the feed for some minutes with all remaining
@@ -169,9 +190,11 @@ def write_events(feed_ts, trips, seen):
 
 
 def run_once(path, state):
-    feed = fetch(path)
+    feed = fetch(path, state)
+    if feed is None:
+        return
     ts = feed.header.timestamp
-    if ts == state["last_ts"]:
+    if not ts or ts == state["last_ts"]:
         return
     state["last_ts"] = ts
     trips = extract(feed, state["route_ids"])

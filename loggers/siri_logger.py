@@ -2,7 +2,9 @@
 
 Writes one JSON line per feed update to DATA_DIR/siri[_NAME]_YYYYMMDD.jsonl.gz (UTC day)
 and one line per cancelled/extra journey or cancelled call to
-DATA_DIR/siri[_NAME]_events_YYYYMMDD.jsonl.gz.
+DATA_DIR/siri[_NAME]_events_YYYYMMDD.jsonl.gz. DATA_DIR/siri[_NAME]_latest.json holds
+the latest update, replaced in one step so readers never see half a file.
+Polls with If-None-Match / If-Modified-Since: an unchanged feed is not downloaded again.
 A journey is kept if it matches any of the filters below.
 
 Environment:
@@ -141,12 +143,17 @@ def parse(data):
 def fetch(path, state=None):
     if path:
         return Path(path).read_bytes()
-    headers = {"If-Modified-Since": state["modified"]} if state and state.get("modified") else {}
+    headers = {}
+    if state and state.get("etag"):
+        headers["If-None-Match"] = state["etag"]
+    if state and state.get("modified"):
+        headers["If-Modified-Since"] = state["modified"]
     r = requests.get(URL, cert=CERT, headers=headers, timeout=120)
     if r.status_code in (204, 304):
         return None
     r.raise_for_status()
     if state is not None:
+        state["etag"] = r.headers.get("ETag")
         state["modified"] = r.headers.get("Last-Modified")
     data = r.content
     return gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data
@@ -157,6 +164,9 @@ def write_snapshot(ts, journeys):
     line = json.dumps({"ts": ts, "fetched": int(time.time()), "journeys": journeys}, separators=(",", ":"))
     with gzip.open(DATA_DIR / f"{PREFIX}_{day}.jsonl.gz", "at", encoding="utf-8") as f:
         f.write(line + "\n")
+    tmp = DATA_DIR / f"{PREFIX}_latest.json.tmp"
+    tmp.write_text(line, encoding="utf-8")
+    os.replace(tmp, DATA_DIR / f"{PREFIX}_latest.json")
 
 
 def _station(stop_ref):
@@ -226,7 +236,7 @@ def main():
         raise SystemExit("SIRI_URL must be set")
     if not (OPERATORS or LINE_PREFIXES or CATEGORIES or LINES):
         log.warning("no SIRI_OPERATORS, SIRI_LINE_PREFIXES, SIRI_CATEGORIES or SIRI_LINES: nothing will be kept")
-    state = {"last_ts": None, "seen": {}, "modified": None}
+    state = {"last_ts": None, "seen": {}, "modified": None, "etag": None}
     failures = 0
     while not stop_requested:
         started = time.monotonic()

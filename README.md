@@ -16,8 +16,8 @@ other regions need their own.
 | `gtfs/fetch_delfi.py` | Download the newest DELFI GTFS feed (daily cron) and reduce it with `filter_gtfs.py` |
 | `gtfs/filter_gtfs.py` | Reduce a GTFS feed to the agencies and lines of a region (streaming, the full feed is ~4 GB) |
 | `regions/*.json` | Region settings: agencies, line names, stop prefix |
-| `loggers/delfi_logger.py` | GTFS-RT trip updates of selected routes |
-| `loggers/siri_logger.py` | SIRI ET journeys filtered by operator, line, category or nearby stops |
+| `loggers/delfi_logger.py` | GTFS-RT trip updates of selected routes; latest snapshot in `latest.json` |
+| `loggers/siri_logger.py` | SIRI ET journeys filtered by operator, line, category or nearby stops; latest update in `siri[_NAME]_latest.json` |
 | `loggers/alerts_logger.py` | GTFS-RT service alerts as new/changed/gone events |
 | `loggers/openboards_logger.py` | DB OpenBoards departures of a few stations (raw responses) |
 | `stations/openstation_netex.py` | Download DB OpenStation NeTEx (all stations) as `stations.csv` |
@@ -84,6 +84,12 @@ files decompress to the same bytes. Needs the `zstd` tool; read back with
 ```
 47 6 * * * cd /path/to/transitfeeds-de && scripts/archive.sh /path/to/data/delfi /path/to/data/siri /path/to/data/openboards >> /path/to/data/archive.log 2>&1
 ```
+
+For live use, the DELFI and SIRI loggers also keep the latest snapshot in
+`latest.json` and `siri[_NAME]_latest.json`, in the same format as a line of the
+daily log. They replace these files in one step (write to `.tmp`, then rename),
+so readers never see half a file; `ts` (feed time) and `fetched` (poll time) tell
+how old the state is. Both poll with `If-None-Match` and `If-Modified-Since`.
 
 ## Tracks per platform pair
 
