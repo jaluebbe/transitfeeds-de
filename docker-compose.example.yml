@@ -63,7 +63,7 @@ services:
               "--siri", "siri=/in/siri/siri_latest.json",
               "--siri", "siri_nahsh=/in/siri/siri_nahsh_latest.json",
               "--siri", "siri_vbn=/in/siri/siri_vbn_latest.json",
-              "--gtfs", "/in/gtfs", "--stations", "/in/gtfs/stations_hamburg.csv",
+              "--gtfs", "/in/gtfs/hamburg_gtfs_*.zip", "--stations", "/in/gtfs/stations_hamburg.csv",
               "--out", "/data/realtime_stops.json"]
     volumes:
       - ./data/delfi:/in/delfi:ro
