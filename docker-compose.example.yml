@@ -56,6 +56,23 @@ services:
       INTERVAL: "120"
       SIRI_CATEGORIES: "Fähre,U-Bahn"
 
+  realtime-stops:
+    <<: *logger
+    command: ["python", "-u", "realtime_stops.py",
+              "--delfi", "/in/delfi/latest.json",
+              "--siri", "siri=/in/siri/siri_latest.json",
+              "--siri", "siri_nahsh=/in/siri/siri_nahsh_latest.json",
+              "--siri", "siri_vbn=/in/siri/siri_vbn_latest.json",
+              "--gtfs", "/in/gtfs", "--stations", "/in/gtfs/stations_hamburg.csv",
+              "--out", "/data/realtime_stops.json"]
+    volumes:
+      - ./data/delfi:/in/delfi:ro
+      - ./data/siri:/in/siri:ro
+      - ./data/gtfs:/in/gtfs:ro  # timetable and station table from scripts/daily.sh
+      - ./data/realtime:/data
+    environment:
+      INTERVAL: "30"
+
   alerts-logger:
     <<: *logger
     command: ["python", "-u", "alerts_logger.py"]

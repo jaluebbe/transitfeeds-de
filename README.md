@@ -18,6 +18,7 @@ other regions need their own.
 | `regions/*.json` | Region settings: agencies, line names, stop prefix |
 | `loggers/delfi_logger.py` | GTFS-RT trip updates of selected routes; latest snapshot in `latest.json` |
 | `loggers/siri_logger.py` | SIRI ET journeys filtered by operator, line, category or nearby stops; latest update in `siri[_NAME]_latest.json` |
+| `loggers/realtime_stops.py` | realtime per stop (line, station, planned departure) from the latest DELFI and SIRI snapshots |
 | `loggers/alerts_logger.py` | GTFS-RT service alerts as new/changed/gone events |
 | `loggers/openboards_logger.py` | DB OpenBoards departures of a few stations (raw responses) |
 | `stations/openstation_netex.py` | Download DB OpenStation NeTEx (all stations) as `stations.csv` |
@@ -90,6 +91,23 @@ For live use, the DELFI and SIRI loggers also keep the latest snapshot in
 daily log. They replace these files in one step (write to `.tmp`, then rename),
 so readers never see half a file; `ts` (feed time) and `fetched` (poll time) tell
 how old the state is. Both poll with `If-None-Match` and `If-Modified-Since`.
+
+`loggers/realtime_stops.py` turns these files into one `realtime_stops.json`
+every 30 s, keyed like the train numbers (`LINE|de:<AGS>:<number>|YYYY-MM-DDTHH:MM`,
+planned local departure), with delay, cancellation and platform per source:
+
+```json
+{"generated": 1798809000,
+ "sources": {"delfi": {"ts": 1798808950, "fetched": 1798808990, "entries": 812}},
+ "stops": {"U1|de:02000:10950|2027-01-01T13:05": {"delfi": {"delay": 60, "cancelled": 0, "platform": null}}}}
+```
+
+DELFI trip updates often carry only delays, so it needs the filtered timetable
+(`--gtfs`, the newest `*_gtfs_*.zip` of a directory); a delay holds for the
+following stops until the next update. SIRI stops named by EVA number need the
+station table (`--stations`). Only departures from 2 h ago to 3 h ahead at
+stations of the timetable or station table are written. Each source stays
+separate: whether a cancellation holds is for the reader to decide.
 
 ## Tracks per platform pair
 
