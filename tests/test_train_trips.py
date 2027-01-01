@@ -15,7 +15,8 @@ A, B, C, D = "8000001", "8000002", "8000003", "8000004"
 @pytest.fixture
 def module(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "loggers"))
-    monkeypatch.delitem(sys.modules, "siri_logger", raising=False)
+    for name in ("siri_logger", "openboards_poll"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
     return load(
         "loggers/train_trips.py",
         "train_trips",
@@ -53,6 +54,7 @@ def entry(eva, planned, delay=0, via=(), time_type="PREVIEW", **extra):
         "timeType": time_type,
         "platform": {"name": "3"},
         "transport": {
+            "type": extra.pop("type", "HIGH_SPEED_TRAIN"),
             "category": "ICE",
             "via": [
                 v if isinstance(v, dict) else {"evaNumber": v} for v in via
@@ -151,7 +153,7 @@ def test_trip_leaving_germany(trips):
     add(trips, "departures", entry(A, -60, 0, [B], destination="8103000"))
     add(trips, "departures", entry(B, -8, 0, [], destination="8103000"))
     (train,) = trips.find(number="1072", now=NOW)
-    assert train["status"] == "abroad"
+    assert train["status"] == "beyond"
 
 
 def test_finished_trip_is_counted_once_and_then_dropped(module, trips):
@@ -220,3 +222,22 @@ def test_trams_and_buses_are_skipped(module):
     assert not module.is_train({"OperatorRef": "webUET#!ADD!#DB"})
     assert not module.is_train({"ProductCategoryRef": "Bus"})
     assert module.is_train({"OperatorRef": "0S", "ProductCategoryRef": "S"})
+
+
+def test_regional_trains_do_not_count_for_coverage(trips):
+    add(trips, "arrivals", entry(D, -40, 0, [B, C], type="REGIONAL_TRAIN"))
+    assert trips.expire(NOW) == []
+
+
+def test_compare_openboards_with_siri(trips):
+    regional = entry(C, 20, 5, [B], type="REGIONAL_TRAIN")
+    regional["journeyInfo"].update(
+        headerJourneyNumber=90294,
+        headerAdministrationId="W3",
+        origin={"evaNumber": "8000263"},
+    )
+    add(trips, "arrivals", regional)
+    trips.add_siri(NOW, [siri_journey()])
+    result = trips.compare(NOW)
+    assert result["trains_in_both"] == 1
+    assert result["minutes_openboards_later"] == {2: 1}

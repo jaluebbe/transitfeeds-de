@@ -2,7 +2,9 @@
 
 Long-distance trains come from the OpenBoards MQTT broker of bahnvorhersage.de
 (station boards, joined into trips here), regional trains and S-Bahn from the
-nationwide SIRI ET feed. Trips are dropped KEEP_HOURS after their last stop;
+nationwide SIRI ET feed. For a region, regional trains can also be taken from
+DB OpenBoards directly (OPENBOARDS_STATIONS), which is more up to date.
+Trips are dropped KEEP_HOURS after their last stop;
 nothing is archived. Only the long-distance trips are saved to
 DATA_DIR/train_trips_state.json, replaced in one step, to survive a restart.
 DATA_DIR/train_coverage_YYYYMMDD.jsonl gets one short line per finished
@@ -14,12 +16,18 @@ Usage:
   python train_trips.py RE7        show running trains of a line
   python train_trips.py stats      state of the service
   python train_trips.py coverage   summary of the coverage files
+  python train_trips.py compare    OpenBoards against SIRI for the same trains
 
-HTTP: /trains?number=1072, /trains?line=RE7[&all=1], /stats (times in epoch seconds)
+HTTP: /trains?number=1072, /trains?line=RE7[&all=1], /stats, /compare (times in epoch seconds)
 
 Environment:
   OPENBOARDS_MQTT_USER, OPENBOARDS_MQTT_PASSWORD   broker login (empty: no long-distance trains)
   OPENBOARDS_MQTT_HOST, OPENBOARDS_MQTT_PORT       default openboards.bahnvorhersage.de, 1883
+  OPENBOARDS_STATIONS   EVA numbers to poll, comma-separated or a .csv table with
+                   a column eva, e.g. of stations/filter_stations.py (default none)
+  OPENBOARDS_TYPES      transport types to poll (default REGIONAL_TRAIN)
+  OPENBOARDS_WINDOW     minutes to look ahead (default 120)
+  DB_CLIENT_ID, DB_API_KEY   DB API Marketplace credentials for these requests
   SIRI_URL, DELFI_CERT, DELFI_KEY   see siri_logger.py (empty SIRI_URL: no regional trains)
   SIRI_INTERVAL    seconds between SIRI polls (default 120)
   SIRI_SKIP_OPERATORS, SIRI_SKIP_CATEGORIES   not a train (default webUET and Bus)
@@ -51,6 +59,7 @@ import brotli
 import paho.mqtt.client as mqtt
 import requests
 
+import openboards_poll
 import siri_logger
 
 TZ = ZoneInfo("Europe/Berlin")
@@ -60,6 +69,13 @@ MQTT_HOST = os.environ.get(
 MQTT_PORT = int(os.environ.get("OPENBOARDS_MQTT_PORT", "1883"))
 MQTT_USER = os.environ.get("OPENBOARDS_MQTT_USER", "")
 MQTT_PASSWORD = os.environ.get("OPENBOARDS_MQTT_PASSWORD", "")
+OPENBOARDS_URL = os.environ.get(
+    "OPENBOARDS_URL",
+    "https://apis.deutschebahn.com/db-api-marketplace/apis/open-boards/v1",
+)
+OPENBOARDS_STATIONS = os.environ.get("OPENBOARDS_STATIONS", "")
+OPENBOARDS_TYPES = os.environ.get("OPENBOARDS_TYPES", "REGIONAL_TRAIN")
+OPENBOARDS_WINDOW = int(os.environ.get("OPENBOARDS_WINDOW", "120"))
 SIRI_INTERVAL = int(os.environ.get("SIRI_INTERVAL", "120"))
 SKIP_OPERATORS = set(os.environ.get("SIRI_SKIP_OPERATORS", "webUET").split(","))
 SKIP_CATEGORIES = set(os.environ.get("SIRI_SKIP_CATEGORIES", "Bus").split(","))
@@ -71,6 +87,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 SAVE_INTERVAL = 300
 FINISHED_AFTER_S = 900
 SAME_CALL_S = 3600
+LONG_DISTANCE = {"HIGH_SPEED_TRAIN", "INTERCITY_TRAIN", "INTER_REGIONAL_TRAIN"}
 SIRI_ID = re.compile(r"(\d+)-(.+?)-(\d+)-(\d{6})(?:_|$)")
 
 log = logging.getLogger("train_trips")
@@ -184,6 +201,7 @@ class Trips:
         self.board_ts = None
         self.siri_ts = None
         self.messages = 0
+        self.poller = None
 
     def load_stations(self, path):
         with open(path, encoding="utf-8") as f:
@@ -254,6 +272,7 @@ class Trips:
         if ts < trip["updated"]:
             return
         trip["updated"] = ts
+        trip["type"] = transport.get("type")
         trip["category"] = transport.get("category")
         trip["line"] = (transport.get("line") or {}).get("name")
         trip["destination"] = info["destination"]["evaNumber"]
@@ -324,7 +343,11 @@ class Trips:
                     "counted"
                 ):
                     trip["counted"] = True
-                    if not trip["partial"] and not trip["cancelled"]:
+                    if (
+                        trip.get("type") in LONG_DISTANCE
+                        and not trip["partial"]
+                        and not trip["cancelled"]
+                    ):
                         finished.append(coverage_record(trip))
         return finished
 
@@ -379,12 +402,8 @@ class Trips:
             status = "planned"
         elif following:
             status = "running"
-        elif (
-            trip["source"] == "openboards"
-            and trip["destination"] != served[-1]["eva"]
-            and not is_german(trip["destination"])
-        ):
-            status = "abroad"
+        elif trip["destination"] not in {s["eva"] for s in stops}:
+            status = "beyond"  # the known stops
         else:
             status = "finished"
         known = {s["eva"] for s in stops}
@@ -409,6 +428,9 @@ class Trips:
     def stats(self, now=None):
         now = now or int(time.time())
         result = {"since": self.since, "messages": self.messages}
+        if self.poller:
+            result["requests"] = self.poller.calls
+            result["groups"] = len(self.poller.due)
         with self.lock:
             for name, trips, ts in (
                 ("openboards", self.openboards, self.board_ts),
@@ -423,6 +445,50 @@ class Trips:
                     **states,
                 }
         return result
+
+    def compare(self, now=None):
+        """Expected arrivals at upcoming stops in OpenBoards and SIRI."""
+        now = now or int(time.time())
+        key = lambda t: (t["number"], t["operator"], t["origin"])
+        same, differences = 0, []
+        missing = Counter()
+        with self.lock:
+            siri = defaultdict(list)
+            for trip in self.siri.values():
+                siri[key(trip)].append(trip)
+            for trip in self.openboards.values():
+                if trip.get("type") in LONG_DISTANCE:
+                    continue
+                if self.describe(trip, now)["status"] != "running":
+                    continue
+                other = next(
+                    (
+                        t
+                        for t in siri[key(trip)]
+                        if abs(t["start"] - trip["start"]) < 12 * 3600
+                    ),
+                    None,
+                )
+                if not other:
+                    missing[trip["operator"]] += 1
+                    continue
+                same += 1
+                theirs = {
+                    (s["eva"], s["arr_planned"]): s["arr"]
+                    for s in other["stops"]
+                }
+                for stop in trip["stops"]:
+                    arr = theirs.get((stop["eva"], stop["arr_planned"]))
+                    if arr and stop["arr"] and stop["arr"] > now:
+                        differences.append(round((stop["arr"] - arr) / 60))
+        return {
+            "trains_in_both": same,
+            "only_openboards": dict(missing.most_common()),
+            "siri_age": self.siri_ts and now - self.siri_ts,
+            "minutes_openboards_later": dict(
+                sorted(Counter(differences).items())
+            ),
+        }
 
     def save(self, path):
         with self.lock:
@@ -532,7 +598,7 @@ def minutes(delay):
 
 
 def title(train):
-    if train["source"] == "siri":
+    if train["line"] and train.get("type") not in LONG_DISTANCE:
         return f"{train['line']} ({train['number']})"
     return f"{train['category']} {train['number']}"
 
@@ -556,6 +622,7 @@ def print_train(train, with_stops):
     )
     if not with_stops:
         return
+    print(f"  {'arrival':<11}{'departure':<10}{'track':>6}")
     for s in train["stops"]:
         columns = []
         for kind in ("arr", "dep"):
@@ -581,14 +648,14 @@ def query(text):
         print_coverage()
         return
     base = f"http://127.0.0.1:{PORT}"
-    if text == "stats":
-        url = f"{base}/stats"
+    if text in ("stats", "compare"):
+        url = f"{base}/{text}"
     else:
         key = "number" if text.isdigit() else "line"
         url = f"{base}/trains?{urllib.parse.urlencode({key: text})}"
     with urllib.request.urlopen(url, timeout=30) as response:
         result = json.load(response)
-    if text == "stats":
+    if text in ("stats", "compare"):
         print(json.dumps(result, indent=1))
         return
     if not result["trains"]:
@@ -605,6 +672,8 @@ def make_handler(trips):
             number, line = args.get("number"), args.get("line")
             if url.path == "/stats":
                 self.reply(200, trips.stats())
+            elif url.path == "/compare":
+                self.reply(200, trips.compare())
             elif url.path == "/trains" and (number or line):
                 found = trips.find(number, line, args.get("all") == "1")
                 self.reply(200, {"trains": found})
@@ -700,6 +769,19 @@ def serve():
     client = start_mqtt(trips) if MQTT_USER else None
     if siri_logger.URL:
         threading.Thread(target=poll_siri, args=(trips,), daemon=True).start()
+    if OPENBOARDS_STATIONS:
+        trips.poller = openboards_poll.Poller(
+            openboards_poll.load_evas(OPENBOARDS_STATIONS),
+            OPENBOARDS_TYPES.split(","),
+            os.environ["DB_CLIENT_ID"],
+            os.environ["DB_API_KEY"],
+            OPENBOARDS_URL,
+            OPENBOARDS_WINDOW,
+            trips.add_board,
+        )
+        threading.Thread(
+            target=trips.poller.run, args=(stop_requested,), daemon=True
+        ).start()
     server = ThreadingHTTPServer(("", PORT), make_handler(trips))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     saved = time.monotonic()
@@ -720,7 +802,7 @@ def main():
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument(
-        "query", nargs="?", help="number, line, stats or coverage"
+        "query", nargs="?", help="number, line, stats, coverage or compare"
     )
     args = parser.parse_args()
     if args.query:
