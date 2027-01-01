@@ -132,6 +132,21 @@ def test_early_terminus_keeps_its_arrival(trips):
     assert train["next_stop"] == C and not train["stops"][-1]["cancelled"]
 
 
+def test_train_under_way_without_known_previous_stop(trips, module, capsys):
+    add(trips, "arrivals", entry(C, 20, 7, [B]))
+    (train,) = trips.find(number="1072", now=NOW)
+    assert train["status"] == "running"
+    assert (train["last_stop"], train["next_stop"]) == (None, C)
+    module.print_train(train, True)
+    assert "? -> 8000003" in capsys.readouterr().out
+
+
+def test_late_start_is_not_under_way(trips):
+    add(trips, "departures", entry(A, -60, 70, [B, C]))
+    (train,) = trips.find(number="1072", now=NOW)
+    assert train["status"] == "planned"
+
+
 def test_trip_leaving_germany(trips):
     add(trips, "departures", entry(A, -60, 0, [B], destination="8103000"))
     add(trips, "departures", entry(B, -8, 0, [], destination="8103000"))

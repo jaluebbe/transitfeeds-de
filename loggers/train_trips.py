@@ -365,8 +365,16 @@ class Trips:
         last = passed[-1] if passed else None
         following = upcoming[0] if upcoming else None
         at_stop = bool(last and following and now <= departs(last))
+        # Boards reach 5 minutes back: the stops before may be unknown.
+        under_way = (
+            not passed
+            and trip["start"] <= now
+            and trip["origin"] not in {s["eva"] for s in stops}
+        )
         if trip["cancelled"] or not served:
             status = "cancelled"
+        elif under_way:
+            status = "running"
         elif not passed or (at_stop and len(passed) == 1):
             status = "planned"
         elif following:
@@ -534,7 +542,7 @@ def print_train(train, with_stops):
     stop_names = {s["eva"]: s["name"] or s["eva"] for s in train["stops"]}
     place = ""
     if train["status"] == "running":
-        where = f"{stop_names[train['last_stop']]}"
+        where = stop_names.get(train["last_stop"], "?")
         place = (
             f", at {where}"
             if train["at_stop"]
