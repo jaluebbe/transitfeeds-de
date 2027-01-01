@@ -340,7 +340,19 @@ function beside(train) {
 function select(id) {
   selected = id;
   draw();
-  show(id);
+  show(id).then(() => { if (id === selected) uncover(id); });
+}
+
+// Moves the map if the details cover the selected train.
+function uncover(id) {
+  const train = trains.find((t) => t.id === id);
+  if (!train || $("detail").hidden) return;
+  const panel = $("detail").getBoundingClientRect();
+  const point = map.project(drawnAt(train));
+  const margin = 30;
+  if (point.x < panel.left - margin || point.x > panel.right || point.y < panel.top - margin || point.y > panel.bottom) return;
+  if (panel.left > margin) map.panBy([point.x - panel.left + 4 * margin, 0]);
+  else map.panBy([0, point.y - ($("controls").getBoundingClientRect().bottom + panel.top) / 2]);
 }
 
 function close() {
