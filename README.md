@@ -22,6 +22,7 @@ other regions need their own.
 | `loggers/train_trips.py` | live state of all trains in Germany in memory, lookup by train number or line |
 | `loggers/openboards_poll.py` | OpenBoards requests for a list of stations, used by `train_trips.py` |
 | `loggers/forecast_log.py` | accuracy of the delay forecasts of OpenBoards, SIRI and GTI, used by `train_trips.py` |
+| `loggers/train_map.py`, `train_map.html` | map of the running trains, served by `train_trips.py` |
 | `loggers/alerts_logger.py` | GTFS-RT service alerts as new/changed/gone events |
 | `loggers/openboards_logger.py` | DB OpenBoards departures of a few stations (raw responses) |
 | `stations/openstation_netex.py` | Download DB OpenStation NeTEx (all stations) as `stations.csv` |
@@ -141,6 +142,13 @@ actual time is the one DB reports (`REAL` in OpenBoards, recorded calls in SIRI)
 With `GTI_ARCHIVE` the departures HVVMap has archived from GTI are included; the
 file is only read, no GTI requests are made. The records are kept for
 `COVERAGE_DAYS`.
+
+With `STATION_COORDS` (a table with `eva`, `lat`, `lon`) the service shows a map of
+all running trains at `/`. Positions are estimated: on the straight line between
+two stops, by the time passed. A train without real-time data at a stop keeps the
+delay of the stop before. `MAP_STYLE` sets another background map. The example
+publishes the port on localhost only; reach it with an SSH tunnel:
+`ssh -L 8085:127.0.0.1:8085 user@server`, then http://localhost:8085/.
 
 The same as JSON: `/trains?number=1072`, `/trains?line=RE7`, `/stats` on port 8080.
 Trips are dropped `KEEP_HOURS` after their last stop and not archived. On disk

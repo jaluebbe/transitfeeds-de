@@ -19,7 +19,7 @@ Usage:
   python train_trips.py compare    OpenBoards against SIRI for the same trains
   python train_trips.py forecasts  forecasts against actual times, see forecast_log.py
 
-HTTP: /trains?number=1072, /trains?line=RE7[&all=1], /stats, /compare (times in epoch seconds)
+HTTP: / is a map (needs STATION_COORDS), /trains?number=1072, /trains?line=RE7[&all=1], /stats, /compare (times in epoch seconds)
 
 Environment:
   OPENBOARDS_MQTT_USER, OPENBOARDS_MQTT_PASSWORD   broker login (empty: no long-distance trains)
@@ -34,6 +34,8 @@ Environment:
   SIRI_INTERVAL    seconds between SIRI polls (default 120)
   SIRI_SKIP_OPERATORS, SIRI_SKIP_CATEGORIES   not a train (default webUET and Bus)
   STATIONS_CSV     table of stations/openstation_netex.py: names, DHID to EVA number
+  STATION_COORDS   table with eva, lat, lon for the map (default none)
+  MAP_STYLE        MapLibre style of the background map (default OpenFreeMap Positron)
   KEEP_HOURS       hours to keep a trip after its last stop (default 3)
   COVERAGE_DAYS    days to keep the coverage and forecast files (default 14)
   DATA_DIR, PORT   default /data, 8080
@@ -41,6 +43,7 @@ Environment:
 
 import argparse
 import csv
+import gzip
 import json
 import logging
 import os
@@ -64,6 +67,7 @@ import requests
 import forecast_log
 import openboards_poll
 import siri_logger
+import train_map
 
 TZ = ZoneInfo("Europe/Berlin")
 MQTT_HOST = os.environ.get(
@@ -84,6 +88,10 @@ SIRI_INTERVAL = int(os.environ.get("SIRI_INTERVAL", "120"))
 SKIP_OPERATORS = set(os.environ.get("SIRI_SKIP_OPERATORS", "webUET").split(","))
 SKIP_CATEGORIES = set(os.environ.get("SIRI_SKIP_CATEGORIES", "Bus").split(","))
 STATIONS_CSV = os.environ.get("STATIONS_CSV", "")
+STATION_COORDS = os.environ.get("STATION_COORDS", "")
+MAP_STYLE = os.environ.get(
+    "MAP_STYLE", "https://tiles.openfreemap.org/styles/positron"
+)
 KEEP_S = float(os.environ.get("KEEP_HOURS", "3")) * 3600
 COVERAGE_DAYS = int(os.environ.get("COVERAGE_DAYS", "14"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -204,6 +212,7 @@ class Trips:
         self.names = {}
         self.dhid_eva = {}
         self.eva_dhid = {}
+        self.coordinates = {}
         self.since = int(time.time())
         self.board_ts = None
         self.siri_ts = None
@@ -360,6 +369,66 @@ class Trips:
                 if abs(t["start"] - trip["start"]) < 12 * 3600
             )
             yield trip, next(others, None)
+
+    def views(self):
+        """{ID: trip}, trains known to both sources once, newest times first."""
+        result = {}
+        paired = set()
+        for trip, other in self.regional_pairs():
+            if other:
+                paired.add(id(other))
+                stops = train_map.merge_stops(other["stops"], trip["stops"])
+                trip = {**trip, "stops": stops, "route": []}
+            result[f"{trip['operator']}-{trip['number']}-{trip['start']}"] = (
+                trip
+            )
+        for trips in (self.openboards, self.siri):
+            for trip in trips.values():
+                if id(trip) in paired:
+                    continue
+                key = f"{trip['operator']}-{trip['number']}-{trip['start']}"
+                result.setdefault(key, trip)
+        return result
+
+    def positions(self, now=None):
+        now = now or int(time.time())
+        trains = []
+        unknown = 0
+        with self.lock:
+            for key, trip in self.views().items():
+                if trip["cancelled"]:
+                    continue
+                section = train_map.locate(trip["stops"], self.coordinates, now)
+                if not section:
+                    status = self.describe(trip, now)["status"]
+                    unknown += status == "running"
+                    continue
+                trains.append(
+                    {
+                        "id": key,
+                        "label": short_title(trip),
+                        "number": trip["number"],
+                        "line": trip["line"],
+                        "group": train_map.group(trip, LONG_DISTANCE),
+                        "section": [*section["from"], *section["to"]],
+                        "departure": section["departure"],
+                        "arrival": section["arrival"],
+                        "delay": section["delay"],
+                    }
+                )
+        return {"now": now, "trains": trains, "without_position": unknown}
+
+    def train(self, key, now=None):
+        now = now or int(time.time())
+        with self.lock:
+            trip = self.views().get(key)
+            if not trip:
+                return None
+            view = self.describe(trip, now)
+        view["label"] = title(trip)
+        for stop in view["stops"]:
+            stop["position"] = self.coordinates.get(stop["eva"])
+        return view
 
     def expire(self, now):
         """Drop old trips, return the newly finished long-distance ones."""
@@ -629,6 +698,12 @@ def title(train):
     return f"{train['category']} {train['number']}"
 
 
+def short_title(trip):
+    if trip["line"] and trip.get("type") not in LONG_DISTANCE:
+        return trip["line"]
+    return title(trip)
+
+
 def print_train(train, with_stops):
     name = lambda key: train[f"{key}_name"] or train[key]
     stop_names = {s["eva"]: s["name"] or s["eva"] for s in train["stops"]}
@@ -694,6 +769,9 @@ def query(text):
 
 
 def make_handler(trips):
+    page = Path(__file__).with_name("train_map.html").read_text("utf-8")
+    page = page.replace("__MAP_STYLE__", MAP_STYLE).encode()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             url = urllib.parse.urlsplit(self.path)
@@ -701,6 +779,13 @@ def make_handler(trips):
             number, line = args.get("number"), args.get("line")
             if url.path == "/stats":
                 self.reply(200, trips.stats())
+            elif url.path == "/" and trips.coordinates:
+                self.send(200, page, "text/html")
+            elif url.path == "/positions":
+                self.reply(200, trips.positions())
+            elif url.path == "/train":
+                train = trips.train(args.get("id"))
+                self.reply(*((200, train) if train else (404, {})))
             elif url.path == "/compare":
                 self.reply(200, trips.compare())
             elif url.path == "/trains" and (number or line):
@@ -713,8 +798,15 @@ def make_handler(trips):
 
         def reply(self, status, content):
             body = json.dumps(content, ensure_ascii=False).encode()
+            self.send(status, body, "application/json")
+
+        def send(self, status, body, content_type):
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            if "gzip" in self.headers.get("Accept-Encoding", ""):
+                body = gzip.compress(body, 5)
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -795,6 +887,8 @@ def serve():
         trips.load_stations(STATIONS_CSV)
     else:
         log.warning("no STATIONS_CSV: stops of private operators stay DHIDs")
+    if STATION_COORDS:
+        trips.coordinates = train_map.load_coordinates(STATION_COORDS)
     client = start_mqtt(trips) if MQTT_USER else None
     if siri_logger.URL:
         threading.Thread(target=poll_siri, args=(trips,), daemon=True).start()

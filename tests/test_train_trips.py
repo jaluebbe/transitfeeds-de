@@ -15,7 +15,7 @@ A, B, C, D = "8000001", "8000002", "8000003", "8000004"
 @pytest.fixture
 def module(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "loggers"))
-    for name in ("siri_logger", "openboards_poll", "forecast_log"):
+    for name in ("siri_logger", "openboards_poll", "forecast_log", "train_map"):
         monkeypatch.delitem(sys.modules, name, raising=False)
     return load(
         "loggers/train_trips.py",
@@ -241,3 +241,63 @@ def test_compare_openboards_with_siri(trips):
     result = trips.compare(NOW)
     assert result["trains_in_both"] == 1
     assert result["minutes_openboards_later"] == {2: 1}
+
+
+@pytest.fixture
+def placed(trips):
+    trips.coordinates = {
+        A: (8.0, 52.0),
+        B: (9.0, 52.0),
+        C: (10.0, 53.0),
+        D: (11.0, 53.0),
+        "8003701": (7.3, 52.5),
+    }
+    trips.dhid_eva["de:03454:8910"] = "8003701"
+    return trips
+
+
+def test_position_between_two_stops(placed):
+    add_regular(placed)
+    result = placed.positions(NOW)
+    (train,) = result["trains"]
+    assert train["label"] == "ICE 1072" and train["group"] == "long"
+    assert train["section"] == [9.0, 52.0, 10.0, 53.0]
+    assert train["departure"] == NOW - 3 * 60
+    assert train["arrival"] == NOW + 27 * 60
+    assert train["delay"] == 7 * 60
+    detail = placed.train(train["id"], NOW)
+    assert detail["stops"][0]["position"] == (8.0, 52.0)
+
+
+def test_train_without_previous_stop_has_no_position(placed):
+    add(placed, "arrivals", entry(C, 20, 7, [B]))
+    result = placed.positions(NOW)
+    assert result["trains"] == [] and result["without_position"] == 1
+
+
+def test_train_of_both_sources_is_shown_once_with_newer_times(placed):
+    regional = entry(C, 20, 6, [B], type="REGIONAL_TRAIN")
+    regional["transport"]["line"] = {"name": "RE15"}
+    regional["journeyInfo"].update(
+        headerJourneyNumber=90294,
+        headerAdministrationId="W3",
+        origin={"evaNumber": "8000263"},
+    )
+    add(placed, "arrivals", regional)
+    placed.add_siri(NOW, [siri_journey()])
+    (train,) = placed.positions(NOW)["trains"]
+    assert train["label"] == "RE15" and train["group"] == "regional"
+    stops = placed.train(train["id"], NOW)["stops"]
+    assert [s["eva"] for s in stops] == ["8003701", B, C]
+    assert stops[2]["arr"] - stops[2]["arr_planned"] == 360
+
+
+def test_delay_is_carried_to_stops_without_realtime(module):
+    stop = module.new_stop
+    first, second = stop(A), stop(B)
+    first.update(dep_planned=100, dep=700)
+    second.update(arr_planned=400)
+    assert module.train_map.timeline([first, second]) == [
+        (A, 700, 700, 600),
+        (B, 1000, 1000, 600),
+    ]

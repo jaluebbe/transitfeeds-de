@@ -81,12 +81,15 @@ services:
       - ./data/openstation:/in/openstation:ro  # stations.csv
       - ./data/gtfs:/in/gtfs:ro  # station table from scripts/daily.sh
       - ./data/trains:/data
+    ports:
+      - "127.0.0.1:8085:8080"
     environment:
       OPENBOARDS_MQTT_USER: ${OPENBOARDS_MQTT_USER}
       OPENBOARDS_MQTT_PASSWORD: ${OPENBOARDS_MQTT_PASSWORD}
       SIRI_URL: ${SIRI_SPNV_URL}
       STATIONS_CSV: /in/openstation/stations.csv
       KEEP_HOURS: "3"
+      # STATION_COORDS: /in/openstation/station_coords.csv  # eva, lat, lon: turns on the map
       # GTI_ARCHIVE: /in/gti/gti_live.sqlite  # HVVMap archive (mount its directory :ro), for forecasts
       OPENBOARDS_STATIONS: /in/gtfs/stations_hamburg.csv  # regional trains around Hamburg
       DB_CLIENT_ID: ${DB_CLIENT_ID}

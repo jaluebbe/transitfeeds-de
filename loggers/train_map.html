@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Züge in Deutschland</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.0/dist/maplibre-gl.css">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.0/dist/maplibre-gl.js"></script>
+<style>
+  :root { --ink: #1c2733; --soft: #5a6775; --line: #d9dfe5; --paper: #fff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; color: var(--ink); }
+  #map { position: fixed; inset: 0; }
+  .panel { position: fixed; z-index: 2; background: var(--paper); border-radius: 8px;
+    box-shadow: 0 1px 6px rgb(0 0 0 / .25); }
+  #controls { top: max(10px, env(safe-area-inset-top)); left: 10px; width: 290px; padding: 10px 12px; }
+  #controls form { display: flex; gap: 6px; margin-bottom: 8px; }
+  input[type=search] { flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 5px 8px;
+    border: 1px solid #93a0ad; border-radius: 5px; }
+  button { font: inherit; padding: 5px 10px; border: 1px solid #93a0ad; border-radius: 5px;
+    background: #f3f6f8; color: inherit; cursor: pointer; }
+  :focus-visible { outline: 2px solid #1261a0; outline-offset: 1px; }
+  #groups label { display: flex; align-items: center; gap: 7px; padding: 3px 0; }
+  #groups output { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--soft); }
+  #legend { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 8px 0; padding: 8px 0 0;
+    border-top: 1px solid var(--line); list-style: none; font-size: 13px; }
+  #legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; }
+  #status { margin: 0; font-size: 12px; color: var(--soft); }
+  #detail { top: max(10px, env(safe-area-inset-top)); right: 10px; width: 390px; max-width: calc(100vw - 20px);
+    max-height: calc(100vh - 50px); overflow: auto; padding: 12px 14px; }
+  #detail header { display: flex; align-items: start; gap: 8px; }
+  #detail h2 { flex: 1; margin: 0; font-size: 17px; }
+  #detail p { margin: 2px 0 8px; color: var(--soft); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th { text-align: left; font-weight: 600; font-size: 12px; color: var(--soft); }
+  th, td { padding: 4px 6px 4px 0; vertical-align: top; border-bottom: 1px solid var(--line); }
+  td:not(:last-child) { white-space: nowrap; }
+  .passed { color: var(--soft); }
+  .cancelled { text-decoration: line-through; color: var(--soft); }
+  .late { color: #b3261e; font-weight: 600; }
+  @media (max-width: 640px) {
+    #controls { width: auto; right: 10px; }
+    #legend { display: none; }
+    #groups { display: flex; gap: 12px; }
+    #groups output { display: none; }
+    #detail { top: auto; bottom: 0; left: 0; right: 0; width: auto; max-width: none; max-height: 50vh;
+      border-radius: 12px 12px 0 0; }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<section id="controls" class="panel">
+  <form id="search">
+    <input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="Zugnummer oder Linie">
+    <button>Suchen</button>
+  </form>
+  <div id="groups">
+    <label><input type="checkbox" value="long" checked>Fernverkehr<output></output></label>
+    <label><input type="checkbox" value="regional" checked>Regional<output></output></label>
+    <label><input type="checkbox" value="city" checked>S-Bahn<output></output></label>
+  </div>
+  <ul id="legend"></ul>
+  <p id="status" role="status">Lade Züge …</p>
+</section>
+<aside id="detail" class="panel" hidden></aside>
+<script>
+const STYLE = "__MAP_STYLE__";
+const POLL_MS = 30000;
+const MOVE_MS = 1000;
+const DELAYS = [
+  [-Infinity, "#1f7a8c", "bis 2 min"],
+  [3, "#e08e00", "3–9 min"],
+  [10, "#c62828", "ab 10 min"],
+];
+const NO_REALTIME = "#7c8794";
+const empty = { type: "FeatureCollection", features: [] };
+
+let trains = [];
+let clockOffset = 0;
+let selected = null;
+let filter = null;
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, className) => {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+};
+const now = () => Date.now() / 1000 + clockOffset;
+const clock = (ts) => ts
+  ? new Date(ts * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" })
+  : "";
+const minutes = (delay) => Math.round(delay / 60);
+const delayText = (delay) => delay === null ? "ohne Echtzeit"
+  : minutes(delay) > 0 ? `+${minutes(delay)} min` : minutes(delay) < 0 ? `${minutes(delay)} min` : "pünktlich";
+
+for (const [color, text] of [...DELAYS.map((d) => [d[1], d[2]]), [NO_REALTIME, "ohne Echtzeit"]]) {
+  const item = el("li");
+  const dot = el("i");
+  dot.style.background = color;
+  item.append(dot, text);
+  $("legend").append(item);
+}
+
+const map = new maplibregl.Map({
+  container: "map", style: STYLE, bounds: [[5.9, 47.3], [15, 55]],
+  attributionControl: { customAttribution: "Zugdaten: DB OpenBoards über bahnvorhersage.de, DELFI e.V. · Positionen geschätzt" },
+});
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
+
+function position(train) {
+  const [x0, y0, x1, y1] = train.section;
+  const share = Math.min(1, Math.max(0, (now() - train.departure) / Math.max(1, train.arrival - train.departure)));
+  return [x0 + (x1 - x0) * share, y0 + (y1 - y0) * share];
+}
+
+function visible(train) {
+  const active = [...document.querySelectorAll("#groups input:checked")].map((i) => i.value);
+  if (train.id === selected) return true;
+  if (filter) return train.number === filter || (train.line || "").toLowerCase() === filter;
+  return active.includes(train.group);
+}
+
+function draw() {
+  const source = map.getSource("trains");
+  if (!source) return;
+  source.setData({
+    type: "FeatureCollection",
+    features: trains.filter(visible).map((t) => ({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: position(t) },
+      properties: {
+        id: t.id, label: t.label, group: t.group, selected: t.id === selected,
+        delay: t.delay === null ? -999 : minutes(t.delay),
+      },
+    })),
+  });
+}
+
+async function load() {
+  try {
+    const response = await fetch("positions");
+    if (!response.ok) throw new Error(response.status);
+    const data = await response.json();
+    clockOffset = data.now - Date.now() / 1000;
+    trains = data.trains;
+    for (const input of document.querySelectorAll("#groups input")) {
+      input.parentNode.querySelector("output").textContent = trains.filter((t) => t.group === input.value).length;
+    }
+    const missing = data.without_position ? ` ${data.without_position} weitere ohne bekannte Position.` : "";
+    $("status").textContent = `${trains.length} Züge, Stand ${clock(data.now)}. Positionen geschätzt.${missing}`;
+    draw();
+    if (selected) show(selected);
+  } catch (error) {
+    $("status").textContent = "Keine Verbindung zum Dienst. Die Karte zeigt den letzten Stand.";
+  }
+}
+
+function timeCell(stop, side) {
+  const cell = el("td");
+  const planned = stop[`${side}_planned`];
+  if (!planned) return cell;
+  cell.append(clock(planned));
+  if (stop[`${side}_cancelled`]) cell.className = "cancelled";
+  else if (stop[side]) {
+    const late = minutes(stop[side] - planned);
+    if (late) cell.append(" ", el("span", late > 0 ? `+${late}` : late, late >= 3 ? "late" : ""));
+  }
+  return cell;
+}
+
+async function show(id) {
+  const response = await fetch(`train?id=${encodeURIComponent(id)}`);
+  if (id !== selected) return;
+  if (!response.ok) return close();
+  const train = await response.json();
+  const scroll = $("detail").scrollTop;
+  const header = el("header");
+  const button = el("button", "Schließen");
+  button.onclick = close;
+  header.append(el("h2", train.label), button);
+  const name = (key) => train[`${key}_name`] || train[key];
+  const age = Math.round(train.age / 60);
+  const table = el("table");
+  const head = el("tr");
+  for (const text of ["Ankunft", "Abfahrt", "Gleis", "Halt"]) head.append(el("th", text));
+  table.append(head);
+  for (const stop of train.stops) {
+    const passed = (stop.dep || stop.dep_planned || stop.arr || stop.arr_planned) < now();
+    const row = el("tr", undefined, passed ? "passed" : "");
+    row.append(timeCell(stop, "arr"), timeCell(stop, "dep"),
+      el("td", stop.platform || stop.platform_planned || ""),
+      el("td", stop.name || stop.eva, stop.cancelled ? "cancelled" : ""));
+    table.append(row);
+  }
+  $("detail").replaceChildren(header,
+    el("p", `${name("origin")} – ${name("destination")}. ${delayText(train.delay)}. Daten ${age < 1 ? "aktuell" : `${age} min alt`}.`),
+    table);
+  $("detail").hidden = false;
+  $("detail").scrollTop = scroll;
+  const places = train.stops.filter((s) => s.position);
+  map.getSource("route")?.setData({
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: places.map((s) => s.position) } },
+      ...places.map((s) => ({ type: "Feature", properties: { name: s.name || "" }, geometry: { type: "Point", coordinates: s.position } })),
+    ],
+  });
+}
+
+function select(id) {
+  selected = id;
+  draw();
+  show(id);
+}
+
+function close() {
+  selected = null;
+  $("detail").hidden = true;
+  map.getSource("route")?.setData(empty);
+  draw();
+}
+
+$("groups").onchange = draw;
+$("query").oninput = () => { if (!$("query").value.trim()) { filter = null; draw(); } };
+$("search").onsubmit = (event) => {
+  event.preventDefault();
+  const text = $("query").value.trim().toLowerCase().replace(/^(ice|ic|ec|nj|flx|en|rj|rjx|tgv)\s*(?=\d)/, "");
+  filter = text || null;
+  const found = text ? trains.filter((t) => t.number === text || (t.line || "").toLowerCase() === text) : [];
+  if (text && !found.length) {
+    filter = null;
+    $("status").textContent = `Kein fahrender Zug „${$("query").value.trim()}“ gefunden.`;
+  } else if (found.length === 1) {
+    map.flyTo({ center: position(found[0]), zoom: Math.max(map.getZoom(), 9) });
+    return select(found[0].id);
+  } else if (found.length) {
+    const bounds = new maplibregl.LngLatBounds();
+    found.forEach((t) => bounds.extend(position(t)));
+    map.fitBounds(bounds, { padding: 80, maxZoom: 10 });
+  }
+  draw();
+};
+
+map.on("load", () => {
+  const font = map.getStyle().layers.find((l) => l.layout?.["text-font"])?.layout["text-font"];
+  map.addSource("route", { type: "geojson", data: empty });
+  map.addSource("trains", { type: "geojson", data: empty });
+  map.addLayer({ id: "route", type: "line", source: "route", filter: ["==", ["geometry-type"], "LineString"],
+    paint: { "line-color": "#1c2733", "line-width": 2, "line-dasharray": [2, 2] } });
+  map.addLayer({ id: "stops", type: "circle", source: "route", filter: ["==", ["geometry-type"], "Point"],
+    paint: { "circle-radius": 4, "circle-color": "#fff", "circle-stroke-color": "#1c2733", "circle-stroke-width": 1.5 } });
+  const size = (factor) => ["*", factor, ["match", ["get", "group"], "long", 1.5, 1]];
+  map.addLayer({ id: "trains", type: "circle", source: "trains",
+    layout: { "circle-sort-key": ["match", ["get", "group"], "long", 2, "regional", 1, 0] },
+    paint: {
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 5, size(2.5), 9, size(5), 13, size(8)],
+      "circle-color": ["case", ["==", ["get", "delay"], -999], NO_REALTIME,
+        ["step", ["get", "delay"], DELAYS[0][1], ...DELAYS.slice(1).flatMap((d) => [d[0], d[1]])]],
+      "circle-stroke-color": ["case", ["get", "selected"], "#1c2733", "#fff"],
+      "circle-stroke-width": ["case", ["get", "selected"], 3, 1],
+    } });
+  if (font) {
+    map.addLayer({ id: "labels", type: "symbol", source: "trains", minzoom: 8,
+      layout: { "text-field": ["get", "label"], "text-font": font, "text-size": 12, "text-offset": [0, 1.1], "text-anchor": "top" },
+      paint: { "text-color": "#1c2733", "text-halo-color": "#fff", "text-halo-width": 1.5 } });
+  }
+  map.on("click", (event) => {
+    const box = [[event.point.x - 8, event.point.y - 8], [event.point.x + 8, event.point.y + 8]];
+    const hits = map.queryRenderedFeatures(box, { layers: ["trains"] });
+    if (hits.length) select(hits[0].properties.id);
+  });
+  map.on("mousemove", (event) => {
+    map.getCanvas().style.cursor = map.queryRenderedFeatures(event.point, { layers: ["trains"] }).length ? "pointer" : "";
+  });
+  load();
+  setInterval(load, POLL_MS);
+  setInterval(() => { if (!document.hidden) draw(); }, MOVE_MS);
+});
+</script>
+</body>
+</html>
