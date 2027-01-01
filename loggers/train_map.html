@@ -245,6 +245,7 @@ function close() {
 }
 
 $("groups").onchange = draw;
+document.addEventListener("keydown", (event) => { if (event.key === "Escape" && selected) close(); });
 $("query").oninput = () => { if (!$("query").value.trim()) { filter = null; draw(); } };
 $("search").onsubmit = (event) => {
   event.preventDefault();
@@ -255,6 +256,7 @@ $("search").onsubmit = (event) => {
     filter = null;
     $("status").textContent = `Kein fahrender Zug „${$("query").value.trim()}“ gefunden.`;
   } else if (found.length === 1) {
+    filter = null;
     map.flyTo({ center: position(found[0]), zoom: Math.max(map.getZoom(), 9) });
     return select(found[0].id);
   } else if (found.length) {
@@ -333,6 +335,7 @@ map.on("load", () => {
     const box = [[event.point.x - 8, event.point.y - 8], [event.point.x + 8, event.point.y + 8]];
     const hits = map.queryRenderedFeatures(box, { layers: ["trains"] });
     if (hits.length) select(hits[0].properties.id);
+    else if (selected) close();
   });
   const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 10, maxWidth: "280px" });
   map.on("mousemove", (event) => {
