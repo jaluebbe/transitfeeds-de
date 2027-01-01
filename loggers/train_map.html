@@ -53,7 +53,7 @@
 <div id="map"></div>
 <section id="controls" class="panel">
   <form id="search">
-    <input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="Zugnummer oder Linie">
+    <input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="ICE 1072 oder RE7">
     <button>Suchen</button>
   </form>
   <div id="groups">
@@ -69,6 +69,7 @@
 const STYLE = "__MAP_STYLE__";
 const POLL_MS = 30000;
 const MOVE_MS = 1000;
+const STATIONS_MS = 600000;
 const DELAYS = [
   [-Infinity, "#1f7a8c", "bis 2 min"],
   [3, "#e08e00", "3–9 min"],
@@ -159,6 +160,11 @@ async function load() {
   }
 }
 
+async function loadStations() {
+  const response = await fetch("stations").catch(() => null);
+  if (response?.ok) map.getSource("stations").setData(await response.json());
+}
+
 function timeCell(stop, side) {
   const cell = el("td");
   const planned = stop[`${side}_planned`];
@@ -246,13 +252,31 @@ $("search").onsubmit = (event) => {
 };
 
 map.on("load", () => {
-  const font = map.getStyle().layers.find((l) => l.layout?.["text-font"])?.layout["text-font"];
+  const fonts = map.getStyle().layers.map((l) => l.layout?.["text-font"]).filter(Array.isArray);
+  const font = fonts[0];
+  const bold = fonts.find((f) => /bold/i.test(f[0])) || font;
+  // Station names as in HVVMap.
+  const stationLabels = (id, source, options) => ({
+    id, type: "symbol", source, ...options,
+    layout: {
+      "text-field": ["get", "name"], "text-font": bold, "text-size": 9.5, "text-anchor": "center",
+      "text-max-width": 14, "text-padding": 2, "text-letter-spacing": 0.05,
+      "symbol-sort-key": ["-", 0, ["coalesce", ["get", "trains"], 0]],
+    },
+    paint: {
+      "text-color": "hsl(232, 41%, 48%)", "text-halo-color": "#fff", "text-halo-width": 0.8,
+      "text-translate": [0, 1], "text-translate-anchor": "viewport",
+    },
+  });
+  const dots = { "circle-radius": 2, "circle-color": "#fff", "circle-stroke-color": "#000", "circle-stroke-width": 1 };
+  map.addSource("stations", { type: "geojson", data: empty });
+  map.addLayer({ id: "stations", type: "circle", source: "stations", minzoom: 8, paint: dots });
   map.addSource("route", { type: "geojson", data: empty });
   map.addSource("trains", { type: "geojson", data: empty });
   map.addLayer({ id: "route", type: "line", source: "route", filter: ["==", ["geometry-type"], "LineString"],
     paint: { "line-color": "#1c2733", "line-width": 2, "line-dasharray": [2, 2] } });
   map.addLayer({ id: "stops", type: "circle", source: "route", filter: ["==", ["geometry-type"], "Point"],
-    paint: { "circle-radius": 4, "circle-color": "#fff", "circle-stroke-color": "#1c2733", "circle-stroke-width": 1.5 } });
+    paint: { ...dots, "circle-radius": 3 } });
   const size = (factor) => ["*", factor, ["match", ["get", "group"], "long", 1.5, 1]];
   map.addLayer({ id: "trains", type: "circle", source: "trains",
     layout: { "circle-sort-key": ["match", ["get", "group"], "long", 2, "regional", 1, 0] },
@@ -268,6 +292,11 @@ map.on("load", () => {
       layout: { "text-field": ["get", "label"], "text-font": font, "text-size": 12, "text-offset": [0, 1.1], "text-anchor": "top" },
       paint: { "text-color": "#1c2733", "text-halo-color": "#fff", "text-halo-width": 1.5 } });
   }
+  if (font) {
+    // Above the train labels: these move and would make the names flicker.
+    map.addLayer(stationLabels("station-names", "stations", { minzoom: 8.5 }));
+    map.addLayer(stationLabels("stop-names", "route", { filter: ["==", ["geometry-type"], "Point"] }));
+  }
   map.on("click", (event) => {
     const box = [[event.point.x - 8, event.point.y - 8], [event.point.x + 8, event.point.y + 8]];
     const hits = map.queryRenderedFeatures(box, { layers: ["trains"] });
@@ -277,7 +306,9 @@ map.on("load", () => {
     map.getCanvas().style.cursor = map.queryRenderedFeatures(event.point, { layers: ["trains"] }).length ? "pointer" : "";
   });
   load();
+  loadStations();
   setInterval(load, POLL_MS);
+  setInterval(loadStations, STATIONS_MS);
   setInterval(() => { if (!document.hidden) draw(); }, MOVE_MS);
 });
 </script>

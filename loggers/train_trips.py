@@ -468,6 +468,29 @@ class Trips:
                 )
         return {"now": now, "trains": trains, "without_position": unknown}
 
+    def stations(self):
+        """Stops of the known trains as GeoJSON, with their number of trains."""
+        count = Counter()
+        with self.lock:
+            for trips in (self.openboards, self.siri):
+                for trip in trips.values():
+                    count.update({s["eva"] for s in trip["stops"]})
+            return {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "Point",
+                            "coordinates": self.coordinates[eva],
+                        },
+                        "properties": {"name": self.names[eva], "trains": n},
+                    }
+                    for eva, n in count.items()
+                    if eva in self.coordinates and eva in self.names
+                ],
+            }
+
     def train(self, key, now=None):
         now = now or int(time.time())
         with self.lock:
@@ -841,6 +864,8 @@ def make_handler(trips):
                 self.send(200, page, "text/html")
             elif url.path == "/positions":
                 self.reply(200, trips.positions())
+            elif url.path == "/stations":
+                self.reply(200, trips.stations())
             elif url.path == "/train":
                 train = trips.train(args.get("id"))
                 self.reply(*((200, train) if train else (404, {})))

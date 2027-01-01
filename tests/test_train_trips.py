@@ -359,3 +359,12 @@ def test_unknown_stops_are_looked_up_in_the_timetable(
     assert scans == []
     again = module.stop_places.StopPlaces(places.feed, tmp_path)
     assert again.places == places.places
+
+
+def test_stations_with_their_number_of_trains(placed):
+    add_regular(placed)
+    placed.add_siri(NOW, [siri_journey()])
+    placed.names.update({B: "B", C: "C"})
+    features = placed.stations()["features"]
+    found = {f["properties"]["name"]: f["properties"] for f in features}
+    assert found["B"]["trains"] == 2 and "A" not in found
