@@ -55,3 +55,43 @@ def test_stop_prefixes_keep_trips_of_other_routes(monkeypatch, tmp_path):
         for n, stop in enumerate(stops):
             tu.stop_time_update.add(stop_sequence=n, stop_id=stop)
     assert [t["route"] for t in delfi.extract(feed, set())] == ["de:hvv:U1:_1", "x:ICE"]
+
+
+class _Response:
+    def __init__(self, status, content=b"", headers=None):
+        self.status_code, self.content, self.headers = status, content, headers or {}
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(self.status_code)
+
+
+def test_latest_json_and_conditional_polls(monkeypatch, tmp_path):
+    env = {"DATA_DIR": str(tmp_path), "DELFI_URL": "https://example.invalid/feed", "ROUTE_PREFIXES": "de:hvv:U"}
+    delfi = load("loggers/delfi_logger.py", "delfi_logger", monkeypatch, env)
+    from google.transit import gtfs_realtime_pb2
+
+    feed = gtfs_realtime_pb2.FeedMessage()
+    feed.header.gtfs_realtime_version = "2.0"
+    feed.header.timestamp = 1796036400
+    tu = feed.entity.add(id="1").trip_update
+    tu.trip.route_id = "de:hvv:U1:_1"
+    tu.stop_time_update.add(stop_sequence=1, stop_id="de:02000:63900:1:1")
+    sent = []
+
+    def get(url, cert, headers, timeout):
+        sent.append(headers)
+        if headers.get("If-None-Match") == '"v1"':
+            return _Response(304)
+        return _Response(200, feed.SerializeToString(), {"ETag": '"v1"', "Last-Modified": "Mon"})
+
+    monkeypatch.setattr(delfi.requests, "get", get)
+    state = {"last_ts": None, "seen": {}, "route_ids": set()}
+    delfi.run_once(None, state)
+    latest = json.loads((tmp_path / "latest.json").read_text())
+    assert latest["ts"] == 1796036400 and latest["trips"][0]["route"] == "de:hvv:U1:_1"
+    assert not list(tmp_path.glob("*.tmp"))
+
+    delfi.run_once(None, state)
+    assert sent == [{}, {"If-None-Match": '"v1"', "If-Modified-Since": "Mon"}]
+    assert len(gzip.open(tmp_path / "trips_20261130.jsonl.gz", "rt").read().splitlines()) == 1

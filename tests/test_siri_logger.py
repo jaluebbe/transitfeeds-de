@@ -100,3 +100,37 @@ def test_a_platform_change_is_no_cancelled_stop(monkeypatch, tmp_path):
 
     line = json.loads(gzip.open(tmp_path / "siri_events_20261129.jsonl.gz", "rt").read())
     assert line["cancelled_stops"] == ["de:02000:10951:1:1"]
+
+
+def test_latest_json_per_feed_name(monkeypatch, tmp_path):
+    import json
+
+    siri = load("loggers/siri_logger.py", "siri_logger", monkeypatch, {"DATA_DIR": str(tmp_path), "SIRI_NAME": "vbn"})
+    journeys = [{"id": "1", "line": "U1", "calls": []}]
+    siri.write_snapshot(1795910400, journeys)
+    siri.write_snapshot(1795910520, journeys)
+    latest = json.loads((tmp_path / "siri_vbn_latest.json").read_text())
+    assert latest["ts"] == 1795910520 and latest["journeys"] == journeys
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_conditional_poll_sends_etag(monkeypatch):
+    siri = load("loggers/siri_logger.py", "siri_logger", monkeypatch, {"SIRI_URL": "https://example.invalid/siri"})
+    sent = []
+
+    class R:
+        def __init__(self, status, headers=None):
+            self.status_code, self.headers, self.content = status, headers or {}, b"<x/>"
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, cert, headers, timeout):
+        sent.append(headers)
+        return R(304) if headers else R(200, {"ETag": '"e1"', "Last-Modified": "Mon"})
+
+    monkeypatch.setattr(siri.requests, "get", get)
+    state = {"modified": None, "etag": None}
+    assert siri.fetch(None, state) == b"<x/>"
+    assert siri.fetch(None, state) is None
+    assert sent == [{}, {"If-None-Match": '"e1"', "If-Modified-Since": "Mon"}]
