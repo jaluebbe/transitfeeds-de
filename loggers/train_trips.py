@@ -15,6 +15,7 @@ Usage:
   python train_trips.py 1072       show trains by number (asks the service)
   python train_trips.py RE7        show running trains of a line
   python train_trips.py unknown    stops without name or coordinates
+  python train_trips.py pairs      pairs of stops for tracks/rail_network.py (JSON)
   python train_trips.py stats      state of the service
   python train_trips.py coverage   summary of the coverage files
   python train_trips.py compare    OpenBoards against SIRI for the same trains
@@ -521,6 +522,37 @@ class Trips:
                 ]
             yield batch
 
+    def pairs(self):
+        """Consecutive stops of all trains, for tracks/rail_network.py."""
+        pairs = {}
+        with self.lock:
+            for trip in self.views().values():
+                kind = train_map.group(trip, LONG_DISTANCE)
+                evas = [
+                    s["eva"]
+                    for s in trip["stops"]
+                    if not (s["arr_cancelled"] or s["dep_cancelled"])
+                ]
+                for a, b in zip(evas, evas[1:]):
+                    if a == b or not {a, b} <= self.coordinates.keys():
+                        continue
+                    pair = pairs.setdefault(
+                        (a, b, kind),
+                        {
+                            "from": a,
+                            "to": b,
+                            "kind": kind,
+                            "start": self.coordinates[a],
+                            "end": self.coordinates[b],
+                            "from_name": self.names.get(a, a),
+                            "to_name": self.names.get(b, b),
+                            "example": title(trip),
+                            "count": 0,
+                        },
+                    )
+                    pair["count"] += 1
+        return {"pairs": list(pairs.values())}
+
     def positions(self, now=None):
         now = now or int(time.time())
         trains = []
@@ -833,7 +865,7 @@ def query(text):
         forecast_log.print_forecasts(DATA_DIR)
         return
     base = f"http://127.0.0.1:{PORT}"
-    if text in ("stats", "compare", "unknown"):
+    if text in ("stats", "compare", "unknown", "pairs"):
         url = f"{base}/{text}"
     else:
         key = "number" if text.isdigit() else "line"
@@ -847,6 +879,9 @@ def query(text):
                 f"{s['count']:>5}  {eva:<28} {s['name'] or '-':<32}"
                 f" {place:<15} {s['example']}"
             )
+        return
+    if text == "pairs":
+        print(json.dumps(result, ensure_ascii=False))
         return
     if text in ("stats", "compare"):
         print(json.dumps(result, indent=1))
@@ -867,6 +902,8 @@ def make_handler(trips):
                 self.reply(200, trips.stats())
             elif url.path == "/unknown":
                 self.reply(200, trips.unknown_stops())
+            elif url.path == "/pairs":
+                self.reply(200, trips.pairs())
             elif url.path == "/compare":
                 self.reply(200, trips.compare())
             elif url.path == "/trains" and (number or line):

@@ -235,6 +235,26 @@ stations, platforms, `lines`, `special`, `length_m`, `source`, `coordinates` as
 `[lon, lat]`), `issues` and `notes`. The geometry is OpenStreetMap data (ODbL): maps
 using it must credit "© OpenStreetMap contributors".
 
+### Ways of trains nationwide
+
+`tracks/rail_network.py` finds the way between two stops on the railway lines of
+OpenStreetMap, for maps of trains whose platform is not known or does not matter.
+It is independent of the platform tracks above and needs only `osmium`
+(`pip install osmium`) and an extract such as `germany-latest.osm.pbf` from
+Geofabrik:
+
+```
+python tracks/rail_network.py build germany-latest.osm.pbf network.sqlite
+python loggers/train_trips.py pairs > pairs.json    # pairs of stops of the running service
+python tracks/rail_network.py route network.sqlite pairs.json routes.sqlite
+```
+
+The fastest way is taken, by `maxspeed` and the top speed of the kind of train,
+without reversing and with `railway:preferred_direction` where tagged. Pairs in
+`routes.sqlite` are not routed again. Both commands report sizes and times, `route`
+also pairs without a way, with a long detour or a reversal. The real way of a
+diverted train is not known.
+
 ## Findings
 
 - DELFI GTFS-RT trip IDs match the static DELFI export of the same week.
