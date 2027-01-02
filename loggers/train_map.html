@@ -103,6 +103,7 @@ const STATIONS_MS = 60000;
 const DESTINATION_ZOOM = 10;
 const STACK_ZOOM = 10;
 const LABEL_ZOOM = 8;
+const LONG_STOP_S = 600;
 const SAME_SPOT_PX = 2;
 const DELAYS = [
   [-Infinity, "#1f7a8c", "bis 2 min"],
@@ -137,7 +138,7 @@ const clock = (ts) => ts
   : "";
 const minutes = (delay) => Math.round(delay / 60);
 const delayText = (delay) => delay === null ? "ohne Echtzeit"
-  : minutes(delay) > 0 ? `+${minutes(delay)} min` : minutes(delay) < 0 ? `${minutes(delay)} min` : "pünktlich";
+  : minutes(delay) > 0 ? `+${minutes(delay)} min` : minutes(delay) < 0 ? `${-minutes(delay)} min zu früh` : "pünktlich";
 
 const withReasons = (text, train) =>
   (train.cancelled || minutes(train.delay) > 0) && train.reasons?.length ? `${text} · ${train.reasons.join(" · ")}` : text;
@@ -325,7 +326,7 @@ function timeCell(stop, side) {
   else if (stop[side]) {
     const late = minutes(stop[side] - planned);
     const about = stop[`${side}_estimated`] ? "≈" : "";
-    if (late) cell.append(" ", el("span", `${about}${late > 0 ? "+" : ""}${late}`, late >= 3 ? "late" : ""));
+    if (late) cell.append(" ", el("span", `${about}${late > 0 ? "+" : "−"}${Math.abs(late)}`, late >= 3 ? "late" : ""));
   }
   return cell;
 }
@@ -355,6 +356,8 @@ function nextStop(train) {
   line.append(el("b", clock(time)));
   const platform = stop.platform || stop.platform_planned;
   if (platform) line.append(`, Gleis ${platform}`);
+  const departure = stop.dep || stop.dep_planned;
+  if (departure - time >= LONG_STOP_S) line.append(`, weiter um ${clock(departure)}`);
   return [line];
 }
 

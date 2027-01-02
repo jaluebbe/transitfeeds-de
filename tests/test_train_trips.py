@@ -501,3 +501,15 @@ def test_outdated_times_are_estimated(module):
 
     fine = [stop(A, None, 0, 10, 9, 1), stop(B, 24, 4, 30, 0, 2)]
     assert module.settled(fine) is fine
+
+
+def test_early_train_waits_for_its_departure(module):
+    first, second, third = (module.new_stop(eva) for eva in (A, B, C))
+    first.update(dep_planned=1000, dep=1000)
+    second.update(arr_planned=5000, arr=3900, dep_planned=7000)
+    third.update(arr_planned=9000)
+    assert module.train_map.timeline([first, second, third]) == [
+        (A, 1000, 1000, 0),
+        (B, 3900, 7000, -1100),
+        (C, 9000, 9000, 0),
+    ]

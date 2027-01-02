@@ -73,6 +73,8 @@ def settled(stops):
         at = bisect.bisect(kept, call)
         near = kept[at - 1] if at else kept[0]
         estimate = planned(call) + time(near) - planned(near)
+        if call[1] == "dep":
+            estimate = max(estimate, planned(call))
         if at and at < len(kept):
             estimate = min(estimate, time(kept[at]))
         stops[call[0]][call[1]] = estimate

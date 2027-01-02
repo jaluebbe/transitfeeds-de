@@ -42,27 +42,31 @@ def merge_stops(stops, newer):
 
 
 def timeline(stops):
-    """[(EVA number, arrival, departure, delay)] of the served stops.
+    """[(EVA number, arrival, departure, delay at arrival)] of the served stops.
 
-    A stop without real-time data takes over the delay of the one before.
+    A stop without real-time data takes over the delay of the one before. A train
+    that is early waits for its scheduled departure.
     """
     result = []
     delay = None
     latest = 0
     for stop in stops:
-        times = []
+        times, delays = [], []
         for side in ("arr", "dep"):
             planned = stop[f"{side}_planned"]
             if not planned or stop[f"{side}_cancelled"]:
                 continue
             if stop[side]:
                 delay = stop[side] - planned
+            elif side == "dep" and delay:
+                delay = max(delay, 0)
             times.append(planned + (delay or 0))
+            delays.append(delay)
         if not times:
             continue
         arrival = max(times[0], latest)
         departure = latest = max(times[-1], arrival)
-        result.append((stop["eva"], arrival, departure, delay))
+        result.append((stop["eva"], arrival, departure, delays[0]))
     return result
 
 
