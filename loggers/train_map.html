@@ -83,6 +83,7 @@ const MOVE_MS = 1000;
 const STATIONS_MS = 60000;
 const DESTINATION_ZOOM = 10;
 const STACK_ZOOM = 10;
+const LABEL_ZOOM = 8;
 const SAME_SPOT_PX = 2;
 const DELAYS = [
   [-Infinity, "#1f7a8c", "bis 2 min"],
@@ -98,6 +99,7 @@ let clockOffset = 0;
 let selected = null;
 let filter = null;
 let stacked = new Map();
+let labelled = new Set();
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, text, className) => {
@@ -173,7 +175,7 @@ function stack(shown) {
     else groups.push({ point, trains: [train] });
   }
   const order = ["long", "regional", "city"];
-  const row = Math.max(20, 3 * Math.min(8, 5 + (zoom - 9) * 0.75) + 3);
+  const row = Math.max(20, 2 * radius({ group: "long" }) + 3);
   for (const group of groups.filter((g) => g.trains.length > 1)) {
     group.trains.sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group)
       || a.label.localeCompare(b.label, "de", { numeric: true }) || a.id.localeCompare(b.id));
@@ -184,6 +186,61 @@ function stack(shown) {
   }
 }
 
+// Size of the circles in the layer "trains".
+function radius(train) {
+  const zoom = map.getZoom();
+  const size = zoom < 9 ? 2.5 + Math.max(0, zoom - 5) * 0.625 : Math.min(8, 5 + (zoom - 9) * 0.75);
+  return size * (train.group === "long" ? 1.5 : 1);
+}
+
+const pen = document.createElement("canvas").getContext("2d");
+const widths = new Map();
+function textWidth(text) {
+  if (!widths.has(text)) {
+    pen.font = "bold 10px 'Noto Sans', system-ui, sans-serif";
+    widths.set(text, pen.measureText(text).width * 1.05);
+  }
+  return widths.get(text);
+}
+
+// As in HVVMap, a label must not cover another train or label. Names of stations
+// do not count, they lie below. Labels shown before come first to avoid flicker.
+function placeLabels(shown) {
+  const before = labelled;
+  labelled = new Set();
+  const zoom = map.getZoom();
+  if (zoom < LABEL_ZOOM) return;
+  const { clientWidth, clientHeight } = map.getContainer();
+  const order = ["long", "regional", "city"];
+  const items = [];
+  for (const train of shown) {
+    const { x, y } = map.project(drawnAt(train));
+    if (x < -300 || y < -20 || x > clientWidth + 20 || y > clientHeight + 20) continue;
+    const r = radius(train);
+    const late = minutes(train.delay) > 0 ? ` +${minutes(train.delay)}` : "";
+    const target = zoom >= DESTINATION_ZOOM && train.destination ? ` ${train.destination}` : "";
+    items.push({
+      train, circle: [x - r, y - r, x + r, y + r],
+      box: [x + 8, y - 8, x + 15 + textWidth(train.label + target + late), y + 8],
+    });
+  }
+  const rank = ({ train }) => [train.id === selected, before.has(train.id), -order.indexOf(train.group), train.delay || 0].map(Number);
+  items.sort((a, b) => {
+    const [p, q] = [rank(a), rank(b)];
+    const i = p.findIndex((value, index) => value !== q[index]);
+    return i < 0 ? 0 : q[i] - p[i];
+  });
+  const overlap = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+  const placed = [];
+  for (const item of items) {
+    const chosen = item.train.id === selected;
+    if (placed.some((box) => overlap(box, item.box))) continue;
+    if (!chosen && items.some((other) => other !== item && overlap(other.circle, item.box))) continue;
+    placed.push(item.box);
+    labelled.add(item.train.id);
+  }
+}
+
 const drawnAt = (train) => stacked.get(train.id) || position(train);
 
 function draw() {
@@ -191,13 +248,14 @@ function draw() {
   if (!source) return;
   const shown = trains.filter(visible);
   stack(shown);
+  placeLabels(shown);
   source.setData({
     type: "FeatureCollection",
     features: shown.map((t, index) => ({
       type: "Feature",
       geometry: { type: "Point", coordinates: drawnAt(t) },
       properties: {
-        id: t.id, index, label: t.label, destination: t.destination, group: t.group, selected: t.id === selected,
+        id: t.id, index, label: t.label, destination: t.destination, group: t.group, selected: t.id === selected, labelled: labelled.has(t.id),
         delay: t.delay === null ? -999 : minutes(t.delay),
       },
     })),
@@ -442,9 +500,14 @@ map.on("load", () => {
   map.addLayer({ id: "stops", type: "circle", source: "route", filter: ["==", ["geometry-type"], "Point"],
     paint: { ...dots, "circle-radius": 3 } });
   const size = (factor) => ["*", factor, ["match", ["get", "group"], "long", 1.5, 1]];
+  if (font) {
+    map.addLayer(stationLabels("main-station-names", "stations", { minzoom: 6, maxzoom: 8.5, filter: longDistance }, "long"));
+    map.addLayer(stationLabels("station-names", "stations", { minzoom: 8.5 }));
+    map.addLayer(stationLabels("stop-names", "route", { filter: ["==", ["geometry-type"], "Point"] }));
+  }
   // Of trains on top of each other, the one in front is also the one with the label.
   const rank = ["+", ["case", ["get", "selected"], 0, ["match", ["get", "group"], "long", 1, "regional", 2, 3]],
-    ["/", ["get", "index"], 1e5]];
+    ["case", ["get", "labelled"], 0, 0.5], ["/", ["get", "index"], 1e5]];
   map.addLayer({ id: "trains", type: "circle", source: "trains",
     layout: { "circle-sort-key": ["-", 0, rank] },
     paint: {
@@ -460,20 +523,15 @@ map.on("load", () => {
     const late = [["case", [">", ["get", "delay"], 0], ["concat", " +", ["get", "delay"]], ""],
       { "text-font": ["literal", bold], "text-color": "#d32f2f" }];
     const target = [["case", ["!=", ["get", "destination"], ""], ["concat", " ", ["get", "destination"]], ""], {}];
-    map.addLayer({ id: "labels", type: "symbol", source: "trains", minzoom: 8,
+    map.addLayer({ id: "labels", type: "symbol", source: "trains", minzoom: LABEL_ZOOM, filter: ["get", "labelled"],
       layout: {
         "text-field": ["step", ["zoom"], ["format", ...line, ...late], DESTINATION_ZOOM, ["format", ...line, ...target, ...late]],
         "text-font": font, "text-size": 10, "text-anchor": "left", "text-offset": [1.1, 0], "text-max-width": 50,
         "icon-image": "plate", "icon-text-fit": "both",
+        "text-allow-overlap": true, "icon-allow-overlap": true, "text-ignore-placement": true, "icon-ignore-placement": true,
         "symbol-sort-key": rank,
       },
       paint: { "text-color": "#000" } });
-  }
-  if (font) {
-    // Above the train labels: these move and would make the names flicker.
-    map.addLayer(stationLabels("main-station-names", "stations", { minzoom: 6, maxzoom: 8.5, filter: longDistance }, "long"));
-    map.addLayer(stationLabels("station-names", "stations", { minzoom: 8.5 }));
-    map.addLayer(stationLabels("stop-names", "route", { filter: ["==", ["geometry-type"], "Point"] }));
   }
   map.on("click", (event) => {
     const train = trainAt(event.point, 8);
