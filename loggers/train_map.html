@@ -53,8 +53,9 @@
   .close { width: 34px; height: 34px; padding: 0; font-size: 16px; line-height: 1; }
   #toggle, .more-toggle { display: none; }
   @media (max-width: 640px) {
-    #controls { width: auto; left: 8px; right: 8px; top: max(8px, env(safe-area-inset-top)); padding: 6px; }
+    #controls { width: fit-content; max-width: min(300px, calc(100vw - 16px)); left: 8px; top: max(8px, env(safe-area-inset-top)); padding: 6px; }
     #controls form { margin: 0; }
+    #query { flex: 0 0 170px; }
     #search button[type=submit] { display: none; }
     #toggle { display: block; }
     #options { padding: 8px 6px 4px; }
@@ -78,7 +79,8 @@
 <div id="map"></div>
 <section id="controls" class="panel">
   <form id="search">
-    <input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="ICE 1072 oder RE7" enterkeyhint="search">
+    <input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="ICE 1072 oder RE7" enterkeyhint="search"
+      autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
     <button type="submit">Suchen</button>
     <button type="button" id="toggle" aria-expanded="false" aria-controls="options">Filter</button>
   </form>
