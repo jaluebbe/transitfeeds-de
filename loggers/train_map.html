@@ -141,6 +141,7 @@ let trains = [];
 let clockOffset = 0;
 let selected = null;
 let filter = null;
+let course = [];
 let stacked = new Map();
 let labelled = new Set();
 
@@ -350,6 +351,7 @@ function draw() {
       },
     })),
   });
+  if (selected && course.length) drawCourse();
 }
 
 async function load() {
@@ -487,10 +489,37 @@ async function show(id) {
   const places = train.stops.filter((s) => s.position && (!s.cancelled || !served));
   map.getSource("route")?.setData({
     type: "FeatureCollection",
-    features: [
-      { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: places.map((s) => s.position) } },
-      ...places.map((s) => ({ type: "Feature", properties: { name: s.name || "" }, geometry: { type: "Point", coordinates: s.position } })),
-    ],
+    features: places.map((s) => ({ type: "Feature", properties: { name: s.name || "" }, geometry: { type: "Point", coordinates: s.position } })),
+  });
+  course = places.map((s) => ({ position: s.position, until: s.dep || s.dep_planned || s.arr || s.arr_planned }));
+  drawCourse();
+}
+
+// The way of the selected train, divided at its position: dotted behind it, dashed ahead.
+function drawCourse() {
+  const source = map.getSource("course");
+  if (!source) return;
+  const line = (ahead, coordinates) => ({ type: "Feature", properties: { ahead }, geometry: { type: "LineString", coordinates } });
+  const points = course.map((c) => c.position);
+  const train = trains.find((t) => t.id === selected);
+  const near = (a, x, y) => Math.abs(a[0] - x) < 1e-4 && Math.abs(a[1] - y) < 1e-4;
+  let next = -1;
+  let here = [];
+  if (train) {
+    const [x0, y0, x1, y1] = train.section;
+    next = points.findIndex((p, i) => i > 0 && near(p, x1, y1) && near(points[i - 1], x0, y0));
+    if (next > 0) here = [position(train)];
+  }
+  if (next < 0) {
+    next = course.findIndex((c) => c.until > now());
+    if (next < 0) next = points.length;
+  }
+  const behind = [...points.slice(0, next), ...here];
+  const ahead = [...here, ...points.slice(here.length ? next : Math.max(0, next - 1))];
+  source.setData({
+    type: "FeatureCollection",
+    // From the destination, so that the dashes do not move with the train.
+    features: [line(false, behind), line(true, ahead.reverse())].filter((f) => f.geometry.coordinates.length > 1),
   });
 }
 
@@ -531,7 +560,11 @@ function beside(id) {
 }
 
 function select(id) {
-  if (id !== selected) $("detail").classList.remove("open");
+  if (id !== selected) {
+    $("detail").classList.remove("open");
+    course = [];
+    map.getSource("course")?.setData(empty);
+  }
   selected = id;
   toggleOptions(false);
   draw();
@@ -555,7 +588,9 @@ function close() {
   selected = null;
   $("detail").hidden = true;
   document.body.classList.remove("selected");
+  course = [];
   map.getSource("route")?.setData(empty);
+  map.getSource("course")?.setData(empty);
   draw();
 }
 
@@ -815,16 +850,19 @@ map.on("load", () => {
   map.addLayer({ id: "main-stations", type: "circle", source: "stations", minzoom: 6, maxzoom: 8, filter: longDistance, paint: dots });
   map.addLayer({ id: "stations", type: "circle", source: "stations", minzoom: 8, paint: dots });
   map.addSource("route", { type: "geojson", data: empty });
+  map.addSource("course", { type: "geojson", data: empty });
   map.addSource("trains", { type: "geojson", data: empty });
-  map.addLayer({ id: "route", type: "line", source: "route", filter: ["==", ["geometry-type"], "LineString"],
-    paint: { "line-color": "#1c2733", "line-width": 2, "line-dasharray": [2, 2] } });
-  map.addLayer({ id: "stops", type: "circle", source: "route", filter: ["==", ["geometry-type"], "Point"],
+  map.addLayer({ id: "course-behind", type: "line", source: "course", filter: ["!", ["get", "ahead"]],
+    layout: { "line-cap": "round" }, paint: { "line-color": "#6b7885", "line-width": 3, "line-dasharray": [0, 2.5] } });
+  map.addLayer({ id: "course-ahead", type: "line", source: "course", filter: ["get", "ahead"],
+    paint: { "line-color": "#1c2733", "line-width": 2.5, "line-dasharray": [3, 1.5] } });
+  map.addLayer({ id: "stops", type: "circle", source: "route",
     paint: { ...dots, "circle-radius": 3 } });
   const size = (factor) => ["*", factor, ["match", ["get", "group"], "long", 1.5, 1]];
   if (font) {
     map.addLayer(stationLabels("main-station-names", "stations", { minzoom: 6, maxzoom: 8.5, filter: longDistance }, "long"));
     map.addLayer(stationLabels("station-names", "stations", { minzoom: 8.5 }));
-    map.addLayer(stationLabels("stop-names", "route", { filter: ["==", ["geometry-type"], "Point"] }));
+    map.addLayer(stationLabels("stop-names", "route", {}));
   }
   // Of trains on top of each other, the one in front is also the one with the label.
   const rank = ["+", ["case", ["get", "selected"], 0, ["match", ["get", "group"], "long", 1, "regional", 2, 3]],
