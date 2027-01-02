@@ -174,12 +174,52 @@ function plate() {
   return context.getImageData(0, 0, 16, 16);
 }
 
-function visible(train) {
+// Several numbers can belong to one train, for example through coaches and seats
+// of a night train. It is shown once, as the one with the shortest number.
+const COUPLED_S = 300;
+function sameTrain(a, b) {
+  if (a.section.join() !== b.section.join()) return false;
+  const apart = Math.max(Math.abs(a.departure - b.departure), Math.abs(a.arrival - b.arrival));
+  const coupled = a.coupled.includes(b.number) || b.coupled.includes(a.number);
+  return coupled ? apart <= COUPLED_S : apart === 0 && a.delay === b.delay && a.group === "long" && b.group === "long";
+}
+
+function joinCoupled() {
+  const places = new Map();
+  for (const train of trains) {
+    const key = train.section.join();
+    places.set(key, [...(places.get(key) || []), train]);
+  }
+  for (const group of places.values()) {
+    group.sort((a, b) => (a.number || "").length - (b.number || "").length || (a.number || "").localeCompare(b.number || ""));
+    const leads = [];
+    for (const train of group) {
+      const lead = leads.find((l) => l.members.some((m) => sameTrain(m, train)));
+      train.lead = lead || train;
+      if (lead) lead.members.push(train);
+      else {
+        train.members = [train];
+        leads.push(train);
+      }
+    }
+  }
+  for (const train of trains.filter((t) => t.members)) {
+    // One number per destination is enough for the label.
+    const shown = train.members.filter((m, i, all) => all.findIndex((o) => o.destination === m.destination) === i);
+    const join = (key) => [...new Set(shown.map((m) => m[key]).filter(Boolean))].join(" / ");
+    train.title = join("label");
+    train.target = join("destination");
+  }
+}
+
+function matches(train) {
   const active = [...document.querySelectorAll("#groups input:checked")].map((i) => i.value);
   if (train.id === selected) return true;
   if (filter) return train.number === filter || (train.line || "").toLowerCase() === filter;
   return active.includes(train.group);
 }
+
+const visible = (train) => Boolean(train.members?.some(matches));
 
 const pixels = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
@@ -202,7 +242,7 @@ function stack(shown) {
   const row = Math.max(20, 2 * radius({ group: "long" }) + 3);
   for (const group of groups.filter((g) => g.trains.length > 1)) {
     group.trains.sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group)
-      || a.label.localeCompare(b.label, "de", { numeric: true }) || a.id.localeCompare(b.id));
+      || a.title.localeCompare(b.title, "de", { numeric: true }) || a.id.localeCompare(b.id));
     group.trains.forEach((train, index) => {
       const dy = (index - (group.trains.length - 1) / 2) * row;
       stacked.set(train.id, map.unproject([group.point.x, group.point.y + dy]).toArray());
@@ -242,13 +282,13 @@ function placeLabels(shown) {
     if (x < -300 || y < -20 || x > clientWidth + 20 || y > clientHeight + 20) continue;
     const r = radius(train);
     const late = minutes(train.delay) > 0 ? ` +${minutes(train.delay)}` : "";
-    const target = zoom >= DESTINATION_ZOOM && train.destination ? ` ${train.destination}` : "";
+    const target = zoom >= DESTINATION_ZOOM && train.target ? ` ${train.target}` : "";
     items.push({
       train, circle: [x - r, y - r, x + r, y + r],
-      box: [x + 8, y - 8, x + 15 + textWidth(train.label + target + late), y + 8],
+      box: [x + 8, y - 8, x + 15 + textWidth(train.title + target + late), y + 8],
     });
   }
-  const rank = ({ train }) => [train.id === selected, before.has(train.id), -order.indexOf(train.group), train.delay || 0].map(Number);
+  const rank = ({ train }) => [isSelected(train), before.has(train.id), -order.indexOf(train.group), train.delay || 0].map(Number);
   items.sort((a, b) => {
     const [p, q] = [rank(a), rank(b)];
     const i = p.findIndex((value, index) => value !== q[index]);
@@ -257,7 +297,7 @@ function placeLabels(shown) {
   const overlap = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
   const placed = [];
   for (const item of items) {
-    const chosen = item.train.id === selected;
+    const chosen = isSelected(item.train);
     if (placed.some((box) => overlap(box, item.box))) continue;
     if (!chosen && items.some((other) => other !== item && overlap(other.circle, item.box))) continue;
     placed.push(item.box);
@@ -265,7 +305,8 @@ function placeLabels(shown) {
   }
 }
 
-const drawnAt = (train) => stacked.get(train.id) || position(train);
+const isSelected = (lead) => lead.members.some((t) => t.id === selected);
+const drawnAt = (train) => stacked.get(train.lead.id) || position(train.lead);
 
 function draw() {
   const source = map.getSource("trains");
@@ -279,7 +320,7 @@ function draw() {
       type: "Feature",
       geometry: { type: "Point", coordinates: drawnAt(t) },
       properties: {
-        id: t.id, index, label: t.label, destination: t.destination, group: t.group, selected: t.id === selected, labelled: labelled.has(t.id),
+        id: t.id, index, label: t.title, destination: t.target, group: t.group, selected: isSelected(t), labelled: labelled.has(t.id),
         delay: t.delay === null ? -999 : minutes(t.delay),
       },
     })),
@@ -300,11 +341,12 @@ async function load() {
     // The data is some seconds old, the header tells the time of the server.
     clockOffset = (Date.parse(response.headers.get("Date")) || Date.now()) / 1000 - Date.now() / 1000;
     trains = data.trains;
+    joinCoupled();
     for (const input of document.querySelectorAll("#groups input")) {
-      input.parentNode.querySelector("output").textContent = trains.filter((t) => t.group === input.value).length;
+      input.parentNode.querySelector("output").textContent = trains.filter((t) => t.members && t.group === input.value).length;
     }
     const missing = data.without_position ? ` ${data.without_position} weitere ohne bekannte Position.` : "";
-    setStatus(`${trains.length} Züge, Stand ${clock(data.now)}. Positionen geschätzt.${missing}`);
+    setStatus(`${trains.filter((t) => t.members).length} Züge, Stand ${clock(data.now)}. Positionen geschätzt.${missing}`);
     draw();
     if (selected) show(selected);
   } catch (error) {
@@ -404,7 +446,7 @@ async function show(id) {
     el("p", `${name("origin")} – ${name("destination")}`),
     el("p", withReasons(train.cancelled ? "Fällt aus" : delayText(train.delay), train), "delay"),
     ...nextStop(train),
-    ...beside({ ...train, id }),
+    ...beside(id),
     rest);
   rest.append(
     ...notices(train, opened),
@@ -436,24 +478,31 @@ function trainAt(point, tolerance) {
   return found.sort((a, b) => distance(a) - distance(b))[0];
 }
 
-// Trains hidden below another one or nearly so, such as coupled trains.
-function trainsBeside(train, place = position) {
+// Trains hidden below another one or nearly so.
+function trainsBeside(train, place = (t) => position(t.lead)) {
   const point = map.project(place(train));
-  return trains.filter((t) => t.id !== train.id && visible(t) && pixels(map.project(place(t)), point) < 6).slice(0, 6);
+  return trains.filter((t) => t !== train.lead && visible(t) && pixels(map.project(place(t)), point) < 6).slice(0, 6);
 }
 
-function beside(train) {
-  const shown = trains.find((t) => t.id === train.id);
-  const others = shown ? trainsBeside(shown) : [];
+function links(text, others, label) {
   if (!others.length) return [];
-  const coupled = others.every((t) => train.coupled_with?.includes(t.number));
-  const line = el("p", coupled ? "Gekoppelt mit " : "Hier auch: ", "beside");
+  const line = el("p", text, "beside");
   for (const other of others) {
-    const button = el("button", other.label);
+    const button = el("button", label(other));
     button.onclick = () => select(other.id);
     line.append(button);
   }
   return [line];
+}
+
+function beside(id) {
+  const train = trains.find((t) => t.id === id);
+  if (!train) return [];
+  return [
+    ...links("Fährt zusammen mit ", train.lead.members.filter((t) => t !== train),
+      (t) => `${t.label}${t.destination && t.destination !== train.destination ? ` nach ${t.destination}` : ""}`),
+    ...links("Hier auch: ", trainsBeside(train), (t) => t.title),
+  ];
 }
 
 function select(id) {
@@ -625,12 +674,12 @@ map.on("load", () => {
     map.getCanvas().style.cursor = train ? "pointer" : "";
     if (!train) return popup.remove();
     const node = el("div");
-    node.append(el("b", `${train.label}${train.destination ? ` nach ${train.destination}` : ""}`));
-    if (train.number && !train.label.endsWith(train.number)) node.append(el("span", `Zugnummer ${train.number}`));
+    node.append(el("b", `${train.title}${train.target ? ` nach ${train.target}` : ""}`));
+    if (train.number && !train.title.includes(train.number)) node.append(el("span", `Zugnummer ${train.number}`));
     if (train.next) node.append(el("span", `Nächster Halt ${train.next}, ${clock(train.arrival)}`));
     node.append(el("span", withReasons(delayText(train.delay), train)));
     const others = trainsBeside(train, drawnAt);
-    if (others.length) node.append(el("span", `Hier auch: ${others.map((t) => t.label).join(", ")}`));
+    if (others.length) node.append(el("span", `Hier auch: ${others.map((t) => t.title).join(", ")}`));
     popup.setLngLat(drawnAt(train)).setDOMContent(node).addTo(map);
   });
   map.on("mouseout", () => popup.remove());
