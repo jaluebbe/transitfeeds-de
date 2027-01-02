@@ -73,7 +73,7 @@
   @media (max-width: 640px) {
     #controls { width: fit-content; max-width: min(300px, calc(100vw - 16px)); left: 8px; top: max(8px, env(safe-area-inset-top)); padding: 6px; }
     #controls form { margin: 0; }
-    .field { flex: 0 0 180px; }
+    .field { flex: none; width: 180px; }
     #suggestions li { padding: 8px; }
     #suggestions { max-height: min(280px, 40dvh); }
     #query { width: 100%; }
@@ -536,7 +536,7 @@ async function show(id) {
   drawCourse();
 }
 
-// The way of the selected train, divided at its position: dotted behind it, dashed ahead.
+// The way of the selected train, divided at its position: dashed behind it, dotted ahead.
 function drawCourse() {
   const source = map.getSource("course");
   if (!source) return;
@@ -559,7 +559,7 @@ function drawCourse() {
   const ahead = [...here, ...points.slice(here.length ? next : Math.max(0, next - 1))];
   source.setData({
     type: "FeatureCollection",
-    // From the destination, so that the dashes do not move with the train.
+    // From the destination, so that the dots do not move with the train.
     features: [line(false, behind), line(true, ahead.reverse())].filter((f) => f.geometry.coordinates.length > 1),
   });
 }
@@ -893,9 +893,9 @@ map.on("load", () => {
   map.addSource("route", { type: "geojson", data: empty });
   map.addSource("course", { type: "geojson", data: empty });
   map.addSource("trains", { type: "geojson", data: empty });
-  map.addLayer({ id: "course-behind", type: "line", source: "course", filter: ["!", ["get", "ahead"]],
-    layout: { "line-cap": "round" }, paint: { "line-color": "#6b7885", "line-width": 3, "line-dasharray": [0, 2.5] } });
   map.addLayer({ id: "course-ahead", type: "line", source: "course", filter: ["get", "ahead"],
+    layout: { "line-cap": "round" }, paint: { "line-color": "#1c2733", "line-width": 3, "line-dasharray": [0, 2.5] } });
+  map.addLayer({ id: "course-behind", type: "line", source: "course", filter: ["!", ["get", "ahead"]],
     paint: { "line-color": "#1c2733", "line-width": 2.5, "line-dasharray": [3, 1.5] } });
   map.addLayer({ id: "stops", type: "circle", source: "route",
     paint: { ...dots, "circle-radius": 3 } });
