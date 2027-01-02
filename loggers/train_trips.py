@@ -542,6 +542,9 @@ class Trips:
                         "number": trip["number"],
                         "line": trip["line"],
                         "coupled": trip.get("coupled_with") or [],
+                        "origin": train_map.short_name(
+                            self.names.get(trip["origin"], "")
+                        ),
                         "destination": train_map.short_name(
                             self.names.get(train_map.destination(trip), "")
                         ),

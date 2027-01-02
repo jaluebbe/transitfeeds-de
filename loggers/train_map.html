@@ -56,7 +56,9 @@
   #suggestions li[aria-selected=true], #suggestions li:hover { background: #e4ecf2; }
   #suggestions b { white-space: nowrap; }
   #suggestions span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--soft); }
-  #suggestions .late { flex: none; }
+  #suggestions .late, #suggestions small { flex: none; }
+  #suggestions small { color: var(--soft); }
+  #suggestions li.direction { padding-left: 24px; }
   .field { position: relative; flex: 1; min-width: 0; display: flex; }
   #query { padding-right: 32px; }
   #query::-webkit-search-cancel-button { display: none; }
@@ -238,7 +240,7 @@ const lineKey = (train) => searchKey(train.line);
 function matches(train) {
   const active = [...document.querySelectorAll("#groups input:checked")].map((i) => i.value);
   if (train.id === selected) return true;
-  if (filter) return train.number === filter || lineKey(train) === filter;
+  if (filter) return filter(train);
   return active.includes(train.group);
 }
 
@@ -585,32 +587,85 @@ document.addEventListener("keydown", (event) => { if (event.key === "Escape" && 
 const SUGGESTIONS = 30;
 const searchKey = (text) => (text || "").toLowerCase().replace(/\s/g, "");
 
-// Lines and trains for the text typed so far, from the trains already loaded.
+const CATEGORIES = {
+  ice: "ICE", ic: "Intercity", ec: "Eurocity", nj: "Nightjets", flx: "Flixtrains",
+  re: "Regional-Express-Züge", rb: "Regionalbahnen", s: "S-Bahnen",
+};
+const ofCategory = (key) => (train) => new RegExp(`^${key}\\d`).test(searchKey(train.label));
+const shortPlace = (name) => (name || "").replace(/\s*Hbf\b.*$/, "");
+const count = (list) => (list.length === 1 ? "1 Zug" : `${list.length} Züge`);
+const operator = (train) => train.id.split("-")[0];
+
+// Line names are used in several regions. Trains belong to the same line if they
+// share a terminus or the operator code.
+function networksOf(members) {
+  const networks = [];
+  for (const train of members) {
+    const marks = [operator(train), train.origin, train.destination].filter(Boolean);
+    const same = networks.filter((n) => marks.some((m) => n.marks.has(m)));
+    const joined = { trains: [...same.flatMap((n) => n.trains), train], marks: new Set([...same.flatMap((n) => [...n.marks]), ...marks]) };
+    for (const network of same) networks.splice(networks.indexOf(network), 1);
+    networks.push(joined);
+  }
+  const view = map.getBounds();
+  const near = (n) => Number(n.trains.some((t) => view.contains(position(t))));
+  return networks.sort((a, b) => near(b) - near(a) || b.trains.length - a.trains.length);
+}
+
+// The two most frequent termini.
+function routeName(members) {
+  const places = new Map();
+  for (const name of members.flatMap((t) => [t.origin, t.destination]).filter(Boolean)) places.set(name, (places.get(name) || 0) + 1);
+  return [...places].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "de")).slice(0, 2).map(([name]) => shortPlace(name)).sort().join(" – ");
+}
+
+function trainEntry(train, number = false) {
+  return {
+    label: train.label,
+    text: `${number && train.line ? `${train.number} ` : ""}${train.destination ? `nach ${train.destination}` : ""}`,
+    late: minutes(train.delay) > 0 ? `+${minutes(train.delay)}` : "",
+    run: () => goTo(train),
+  };
+}
+
+// Lines by route and trains for the text typed so far, from the trains already loaded.
 function suggestionsFor(text) {
   const key = searchKey(text);
   if (!key) return [];
+  const numeric = (a, b) => a.localeCompare(b, "de", { numeric: true });
+  const result = [];
+  if (CATEGORIES[key]) {
+    const members = trains.filter(ofCategory(key));
+    if (members.length) {
+      result.push({ label: key.toUpperCase(), text: `alle ${CATEGORIES[key]}`, count: String(members.length), run: () => showTrains(ofCategory(key)) });
+    }
+  }
   const lines = new Map();
-  const found = [];
   for (const train of trains) {
     const line = lineKey(train);
     if (line.startsWith(key)) lines.set(line, [...(lines.get(line) || []), train]);
-    // Single trains of a line only once the line is complete.
-    if (line === key || (train.number || "").startsWith(key) || (!line && searchKey(train.label).startsWith(key))) found.push(train);
   }
-  const numeric = (a, b) => a.localeCompare(b, "de", { numeric: true });
-  const several = [...lines].filter(([, members]) => members.length > 1).sort((a, b) => numeric(a[0], b[0]));
-  const single = [...lines].filter(([line, members]) => members.length === 1 && line !== key).map(([, members]) => members[0]);
-  const rest = [...new Set([...found, ...single])]
-    .sort((a, b) => numeric(a.label, b.label) || numeric(a.destination || "", b.destination || ""));
-  return [
-    ...several.map(([line, members]) => ({ label: members[0].line, text: `alle ${members.length} Züge`, run: () => showLine(line) })),
-    ...rest.map((train) => ({
-      label: train.label,
-      text: train.destination ? `nach ${train.destination}` : "",
-      late: minutes(train.delay) > 0 ? `+${minutes(train.delay)}` : "",
-      run: () => goTo(train),
-    })),
-  ].slice(0, SUGGESTIONS);
+  for (const [line, members] of [...lines].sort((a, b) => numeric(a[0], b[0]))) {
+    for (const network of networksOf(members)) {
+      if (network.trains.length === 1) {
+        result.push(trainEntry(network.trains[0]));
+        continue;
+      }
+      const within = (t) => lineKey(t) === line && [operator(t), t.origin, t.destination].some((m) => network.marks.has(m));
+      result.push({ label: members[0].line, text: routeName(network.trains), count: count(network.trains), run: () => showTrains(within) });
+      // The directions only once the line is complete.
+      if (line !== key) continue;
+      const targets = [...new Set(network.trains.map((t) => t.destination).filter(Boolean))].sort(numeric);
+      if (targets.length < 2) continue;
+      for (const target of targets) {
+        const towards = (t) => within(t) && t.destination === target;
+        result.push({ label: members[0].line, direction: true, text: `nach ${target}`, count: count(network.trains.filter(towards)), run: () => showTrains(towards) });
+      }
+    }
+  }
+  const single = trains.filter((t) => (t.number || "").startsWith(key) || (!t.line && searchKey(t.label).startsWith(key)));
+  result.push(...single.sort((a, b) => numeric(a.label, b.label)).map((t) => trainEntry(t, true)));
+  return result.slice(0, SUGGESTIONS);
 }
 
 let suggestions = [];
@@ -623,7 +678,10 @@ function suggest(text) {
     const item = el("li");
     item.id = `suggestion-${index}`;
     item.role = "option";
-    item.append(el("b", entry.label), el("span", entry.text));
+    if (entry.direction) item.className = "direction";
+    else item.append(el("b", entry.label));
+    item.append(el("span", entry.text));
+    if (entry.count) item.append(el("small", entry.count));
     if (entry.late) item.append(el("b", entry.late, "late"));
     // Keeps the focus, so that the list is still there for the click.
     item.onpointerdown = (event) => { if (event.pointerType === "mouse") event.preventDefault(); };
@@ -665,10 +723,13 @@ function goTo(train) {
   select(train.id);
 }
 
-function showLine(line) {
-  filter = line;
+// Only the trains that pass the test, also after the next update.
+function showTrains(test) {
+  const found = trains.filter(test);
+  if (found.length === 1) return goTo(found[0]);
+  filter = test;
   const bounds = new maplibregl.LngLatBounds();
-  trains.filter((t) => lineKey(t) === line || t.number === line).forEach((t) => bounds.extend(position(t)));
+  found.forEach((t) => bounds.extend(position(t)));
   map.fitBounds(bounds, { padding: 80, maxZoom: 10 });
   draw();
 }
@@ -697,10 +758,10 @@ $("search").onsubmit = (event) => {
   if (marked >= 0) return choose(suggestions[marked]);
   suggest("");
   $("query").blur();
-  const text = searchKey($("query").value).replace(/^(ice|ic|ec|nj|flx|en|rj|rjx|tgv|uex)(?=\d)/, "");
-  const found = text ? trains.filter((t) => t.number === text || lineKey(t) === text) : [];
-  if (found.length === 1) return goTo(found[0]);
-  if (found.length) return showLine(text);
+  const key = searchKey($("query").value);
+  const text = key.replace(/^(ice|ic|ec|nj|flx|en|rj|rjx|tgv|uex)(?=\d)/, "");
+  const test = CATEGORIES[key] ? ofCategory(key) : (t) => t.number === text || lineKey(t) === text;
+  if (text && trains.some(test)) return showTrains(test);
   filter = null;
   if (text) setStatus(`Kein fahrender Zug „${$("query").value.trim()}“ gefunden.`, true);
   draw();
