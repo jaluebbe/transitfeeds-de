@@ -7,6 +7,9 @@ The browser moves it along, so every feature carries its stops and times.
 import csv
 import re
 
+# Longer sections come from stops with a wrong date.
+MAX_SECTION_S = 12 * 3600
+
 
 def load_coordinates(path):
     """({EVA number: (lon, lat)}, {EVA number: name}) of a table with
@@ -75,6 +78,8 @@ def locate(stops, coordinates, now):
     served = [s for s in timeline(stops) if s[0] in coordinates]
     for current, following in zip(served, served[1:]):
         if current[1] <= now < following[1]:
+            if following[1] - current[2] > MAX_SECTION_S:
+                return None
             return {
                 "from": coordinates[current[0]],
                 "to": coordinates[following[0]],

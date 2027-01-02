@@ -513,3 +513,14 @@ def test_early_train_waits_for_its_departure(module):
         (B, 3900, 7000, -1100),
         (C, 9000, 9000, 0),
     ]
+
+
+def test_stop_with_a_wrong_date_gives_no_position(module):
+    first, second = module.new_stop(A), module.new_stop(B)
+    first.update(dep_planned=1000)
+    second.update(arr_planned=2000)
+    coordinates = {A: (8.0, 52.0), B: (9.0, 52.0)}
+    locate = module.train_map.locate
+    assert locate([first, second], coordinates, 1500)["next"] == B
+    second.update(arr_planned=2000 + 86400)
+    assert locate([first, second], coordinates, 1500) is None
