@@ -198,6 +198,46 @@ function plate() {
   return context.getImageData(0, 0, 16, 16);
 }
 
+// Turns a circle of 10 px into a drop that points in the direction of travel. The
+// sides touch the circle, its center is the center of the image.
+function tip(color, outline, width) {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 96;
+  const context = canvas.getContext("2d");
+  const sides = () => {
+    context.beginPath();
+    context.moveTo(30.7, 38);
+    context.lineTo(48, 8);
+    context.lineTo(65.3, 38);
+  };
+  context.lineJoin = "round";
+  context.lineWidth = width;
+  context.strokeStyle = outline;
+  sides();
+  context.stroke();
+  context.fillStyle = color;
+  sides();
+  context.lineTo(48, 48);
+  context.fill();
+  return context.getImageData(0, 0, 96, 96);
+}
+const TIP_REACH = 2;
+
+// Degrees clockwise from north, null without a direction.
+function heading(train) {
+  const [x0, y0, x1, y1] = train.section;
+  if (x0 === x1 && y0 === y1) return null;
+  const east = (x1 - x0) * Math.cos((y0 + y1) / 2 * Math.PI / 180);
+  return Math.round((Math.atan2(east, y1 - y0) * 180 / Math.PI + 360) % 360);
+}
+
+// Distance of the label in px, clear of a tip that points towards it.
+function labelGap(train) {
+  const direction = heading(train.lead);
+  const towards = direction !== null && Math.abs((direction - map.getBearing() + 720) % 360 - 90) < 50;
+  return towards ? Math.max(11, TIP_REACH * radius(train) + 3) : 11;
+}
+
 // Several numbers can belong to one train, for example through coaches and seats
 // of a night train. It is shown once, as the one with the shortest number.
 const COUPLED_S = 300;
@@ -311,7 +351,7 @@ function placeLabels(shown) {
     const target = zoom >= DESTINATION_ZOOM && train.target ? ` ${train.target}` : "";
     items.push({
       train, circle: [x - r, y - r, x + r, y + r],
-      box: [x + 8, y - 8, x + 15 + textWidth(train.title + target + late), y + 8],
+      box: [x + labelGap(train) - 3, y - 8, x + labelGap(train) + 4 + textWidth(train.title + target + late), y + 8],
     });
   }
   const rank = ({ train }) => [isSelected(train), before.has(train.id), -order.indexOf(train.group), train.delay || 0].map(Number);
@@ -348,6 +388,7 @@ function draw() {
       properties: {
         id: t.id, index, label: t.title, destination: t.target, group: t.group, selected: isSelected(t), labelled: labelled.has(t.id),
         delay: t.delay === null ? -999 : minutes(t.delay),
+        heading: heading(t), offset: [labelGap(t) / 10, 0],
       },
     })),
   });
@@ -867,14 +908,25 @@ map.on("load", () => {
   // Of trains on top of each other, the one in front is also the one with the label.
   const rank = ["+", ["case", ["get", "selected"], 0, ["match", ["get", "group"], "long", 1, "regional", 2, 3]],
     ["case", ["get", "labelled"], 0, 0.5], ["/", ["get", "index"], 1e5]];
+  [NO_REALTIME, ...DELAYS.map((d) => d[1])].forEach((color) => {
+    map.addImage(`tip ${color}`, tip(color, "#fff", 5), { pixelRatio: 2 });
+    map.addImage(`selected tip ${color}`, tip(color, "#1c2733", 11), { pixelRatio: 2 });
+  });
+  const byDelay = (value) => ["case", ["==", ["get", "delay"], -999], value(NO_REALTIME),
+    ["step", ["get", "delay"], value(DELAYS[0][1]), ...DELAYS.slice(1).flatMap((d) => [d[0], value(d[1])])]];
   map.addLayer({ id: "trains", type: "circle", source: "trains",
     layout: { "circle-sort-key": ["-", 0, rank] },
     paint: {
       "circle-radius": ["interpolate", ["linear"], ["zoom"], 5, size(2.5), 9, size(5), 13, size(8)],
-      "circle-color": ["case", ["==", ["get", "delay"], -999], NO_REALTIME,
-        ["step", ["get", "delay"], DELAYS[0][1], ...DELAYS.slice(1).flatMap((d) => [d[0], d[1]])]],
+      "circle-color": byDelay((color) => color),
       "circle-stroke-color": ["case", ["get", "selected"], "#1c2733", "#fff"],
       "circle-stroke-width": ["case", ["get", "selected"], 3, 1],
+    } });
+  map.addLayer({ id: "tips", type: "symbol", source: "trains", minzoom: LABEL_ZOOM, filter: ["!=", ["get", "heading"], null],
+    layout: {
+      "icon-image": ["concat", ["case", ["get", "selected"], "selected ", ""], byDelay((color) => `tip ${color}`)], "icon-rotate": ["get", "heading"], "icon-rotation-alignment": "map",
+      "icon-size": ["interpolate", ["linear"], ["zoom"], 5, size(0.25), 9, size(0.5), 13, size(0.8)],
+      "icon-allow-overlap": true, "icon-ignore-placement": true, "symbol-sort-key": ["-", 0, rank],
     } });
   if (font) {
     map.addImage("plate", plate(), { pixelRatio: 2, stretchX: [[6, 10]], stretchY: [[6, 10]], content: [6, 2, 10, 14] });
@@ -885,7 +937,7 @@ map.on("load", () => {
     map.addLayer({ id: "labels", type: "symbol", source: "trains", minzoom: LABEL_ZOOM, filter: ["get", "labelled"],
       layout: {
         "text-field": ["step", ["zoom"], ["format", ...line, ...late], DESTINATION_ZOOM, ["format", ...line, ...target, ...late]],
-        "text-font": font, "text-size": 10, "text-anchor": "left", "text-offset": [1.1, 0], "text-max-width": 50,
+        "text-font": font, "text-size": 10, "text-anchor": "left", "text-offset": ["array", "number", 2, ["get", "offset"]], "text-max-width": 50,
         "icon-image": "plate", "icon-text-fit": "both",
         "text-allow-overlap": true, "icon-allow-overlap": true, "text-ignore-placement": true, "icon-ignore-placement": true,
         "symbol-sort-key": rank,
