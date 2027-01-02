@@ -50,13 +50,27 @@
   .late { color: #b3261e; font-weight: 600; }
   .maplibregl-popup-content { padding: 7px 10px; font: 13px/1.4 system-ui, sans-serif; }
   .maplibregl-popup-content b, .maplibregl-popup-content span { display: block; }
+  .close { width: 34px; height: 34px; padding: 0; font-size: 16px; line-height: 1; }
+  #toggle, .more-toggle { display: none; }
   @media (max-width: 640px) {
-    #controls { width: auto; right: 10px; }
-    #legend { display: none; }
-    #groups { display: flex; gap: 12px; }
-    #groups output { display: none; }
-    #detail { top: auto; bottom: 0; left: 0; right: 0; width: auto; max-width: none; max-height: 50vh;
-      border-radius: 12px 12px 0 0; }
+    #controls { width: auto; left: 8px; right: 8px; top: max(8px, env(safe-area-inset-top)); padding: 6px; }
+    #controls form { margin: 0; }
+    #search button[type=submit] { display: none; }
+    #toggle { display: block; }
+    #options { padding: 8px 6px 4px; }
+    #controls:not(.open) #options, #controls:not(.open) #status:not(.warning) { display: none; }
+    #status { padding: 0 6px 4px; }
+    #status.warning { padding-top: 6px; }
+    #groups { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+    #groups output { margin-left: 0; }
+    /* The map needs the space while a train is selected. */
+    .selected #controls, .maplibregl-ctrl-bottom-right .maplibregl-ctrl-group { display: none; }
+    #detail { top: auto; bottom: 0; left: 0; right: 0; width: auto; max-width: none; max-height: 60vh; max-height: 60dvh;
+      padding: 10px 14px max(10px, env(safe-area-inset-bottom)); border-radius: 12px 12px 0 0; }
+    #detail p { margin: 2px 0 4px; }
+    #detail header { position: sticky; top: -10px; margin: -10px -14px 0; padding: 10px 14px 4px; background: var(--paper); z-index: 1; }
+    .more-toggle { display: block; }
+    #detail:not(.open) .more { display: none; }
   }
 </style>
 </head>
@@ -64,15 +78,18 @@
 <div id="map"></div>
 <section id="controls" class="panel">
   <form id="search">
-    <input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="ICE 1072 oder RE7">
-    <button>Suchen</button>
+    <input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="ICE 1072 oder RE7" enterkeyhint="search">
+    <button type="submit">Suchen</button>
+    <button type="button" id="toggle" aria-expanded="false" aria-controls="options">Filter</button>
   </form>
+  <div id="options">
   <div id="groups">
     <label><input type="checkbox" value="long" checked>Fernverkehr<output></output></label>
     <label><input type="checkbox" value="regional" checked>Regional<output></output></label>
     <label><input type="checkbox" value="city" checked>S-Bahn<output></output></label>
   </div>
   <ul id="legend"></ul>
+  </div>
   <p id="status" role="status">Lade Züge …</p>
 </section>
 <aside id="detail" class="panel" hidden></aside>
@@ -102,6 +119,10 @@ let stacked = new Map();
 let labelled = new Set();
 
 const $ = (id) => document.getElementById(id);
+const setStatus = (text, warning = false) => {
+  $("status").textContent = text;
+  $("status").classList.toggle("warning", warning);
+};
 const el = (tag, text, className) => {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
@@ -268,7 +289,7 @@ async function load() {
     if (response.status === 503) {
       trains = [];
       draw();
-      $("status").textContent = "Zurzeit keine aktuellen Zugdaten.";
+      setStatus("Zurzeit keine aktuellen Zugdaten.", true);
       return;
     }
     if (!response.ok) throw new Error(response.status);
@@ -280,11 +301,11 @@ async function load() {
       input.parentNode.querySelector("output").textContent = trains.filter((t) => t.group === input.value).length;
     }
     const missing = data.without_position ? ` ${data.without_position} weitere ohne bekannte Position.` : "";
-    $("status").textContent = `${trains.length} Züge, Stand ${clock(data.now)}. Positionen geschätzt.${missing}`;
+    setStatus(`${trains.length} Züge, Stand ${clock(data.now)}. Positionen geschätzt.${missing}`);
     draw();
     if (selected) show(selected);
   } catch (error) {
-    $("status").textContent = "Keine Verbindung zum Dienst. Die Karte zeigt den letzten Stand.";
+    setStatus("Keine Verbindung zum Dienst. Die Karte zeigt den letzten Stand.", true);
   }
 }
 
@@ -323,6 +344,28 @@ function notices(train, opened) {
   return [list];
 }
 
+function nextStop(train) {
+  const stop = train.stops.find((s) => s.eva === train.next_stop && !s.cancelled
+    && (s.arr || s.arr_planned || s.dep || s.dep_planned) > now());
+  if (!stop || train.status !== "running") return [];
+  const line = el("p", `Nächster Halt ${stop.name || stop.eva}, `);
+  const time = stop.arr || stop.arr_planned || stop.dep || stop.dep_planned;
+  line.append(el("b", clock(time)));
+  const platform = stop.platform || stop.platform_planned;
+  if (platform) line.append(`, Gleis ${platform}`);
+  return [line];
+}
+
+// On small screens only the summary is shown at first.
+function expand(open) {
+  $("detail").classList.toggle("open", open);
+  const toggle = $("detail").querySelector(".more-toggle");
+  if (toggle) toggle.textContent = open ? "Weniger" : "Alle Halte";
+  const ahead = $("detail").querySelector("tr:not(.passed) td");
+  $("detail").scrollTop = open && ahead ? ahead.offsetTop + ahead.offsetParent.offsetTop - $("detail").clientHeight / 2 : 0;
+  if (selected) uncover(selected);
+}
+
 async function show(id) {
   const response = await fetch(`train?id=${encodeURIComponent(id)}`);
   if (id !== selected) return;
@@ -331,9 +374,12 @@ async function show(id) {
   const scroll = $("detail").scrollTop;
   const opened = [...$("detail").querySelectorAll("details[open] summary")].map((s) => s.textContent);
   const header = el("header");
-  const button = el("button", "Schließen");
+  const more = el("button", $("detail").classList.contains("open") ? "Weniger" : "Alle Halte", "more-toggle");
+  more.onclick = () => expand(!$("detail").classList.contains("open"));
+  const button = el("button", "✕", "close");
+  button.ariaLabel = button.title = "Schließen";
   button.onclick = close;
-  header.append(el("h2", train.label), button);
+  header.append(el("h2", train.label), more, button);
   const name = (key) => train[`${key}_name`] || train[key];
   const age = Math.round(train.age / 60);
   const table = el("table");
@@ -348,18 +394,25 @@ async function show(id) {
       el("td", stop.name || stop.eva, stop.cancelled ? "cancelled" : ""));
     table.append(row);
   }
+  const rest = el("div", undefined, "more");
   $("detail").replaceChildren(header,
     el("p", `${name("origin")} – ${name("destination")}`),
     el("p", withReasons(train.cancelled ? "Fällt aus" : delayText(train.delay), train), "delay"),
+    ...nextStop(train),
     ...beside({ ...train, id }),
+    rest);
+  rest.append(
     ...notices(train, opened),
     table,
     ...(train.stops.some((s) => s.arr_estimated || s.dep_estimated)
       ? [el("p", "≈ geschätzt, weil die Meldung dieses Halts älter ist und nicht zu den übrigen passt")] : []),
     el("p", `Daten ${age < 1 ? "aktuell" : `${age} min alt`}`));
   $("detail").hidden = false;
+  document.body.classList.add("selected");
   $("detail").scrollTop = scroll;
-  const places = train.stops.filter((s) => s.position);
+  // Skipped stops are not on the way of a diverted train.
+  const served = train.stops.some((s) => !s.cancelled);
+  const places = train.stops.filter((s) => s.position && (!s.cancelled || !served));
   map.getSource("route")?.setData({
     type: "FeatureCollection",
     features: [
@@ -399,7 +452,9 @@ function beside(train) {
 }
 
 function select(id) {
+  if (id !== selected) $("detail").classList.remove("open");
   selected = id;
+  toggleOptions(false);
   draw();
   show(id).then(() => { if (id === selected) uncover(id); });
 }
@@ -408,6 +463,7 @@ function select(id) {
 function uncover(id) {
   const train = trains.find((t) => t.id === id);
   if (!train || $("detail").hidden) return;
+  if (map.isMoving()) return map.once("moveend", () => { if (id === selected) uncover(id); });
   const panel = $("detail").getBoundingClientRect();
   const point = map.project(drawnAt(train));
   const margin = 30;
@@ -419,21 +475,40 @@ function uncover(id) {
 function close() {
   selected = null;
   $("detail").hidden = true;
+  document.body.classList.remove("selected");
   map.getSource("route")?.setData(empty);
   draw();
 }
 
+let swipe = null;
+$("detail").addEventListener("touchstart", (event) => {
+  swipe = event.target.closest("header") || !$("detail").classList.contains("open") ? event.touches[0].clientY : null;
+}, { passive: true });
+$("detail").addEventListener("touchend", (event) => {
+  if (swipe === null || getComputedStyle($("detail")).bottom !== "0px") return;
+  const moved = event.changedTouches[0].clientY - swipe;
+  if (moved < -30) expand(true);
+  else if (moved > 30) $("detail").classList.contains("open") ? expand(false) : close();
+}, { passive: true });
+
+function toggleOptions(open) {
+  $("controls").classList.toggle("open", open);
+  $("toggle").ariaExpanded = String(open);
+}
+
+$("toggle").onclick = () => toggleOptions(!$("controls").classList.contains("open"));
 $("groups").onchange = draw;
 document.addEventListener("keydown", (event) => { if (event.key === "Escape" && selected) close(); });
 $("query").oninput = () => { if (!$("query").value.trim()) { filter = null; draw(); } };
 $("search").onsubmit = (event) => {
   event.preventDefault();
+  $("query").blur();
   const text = $("query").value.trim().toLowerCase().replace(/^(ice|ic|ec|nj|flx|en|rj|rjx|tgv)\s*(?=\d)/, "");
   filter = text || null;
   const found = text ? trains.filter((t) => t.number === text || (t.line || "").toLowerCase() === text) : [];
   if (text && !found.length) {
     filter = null;
-    $("status").textContent = `Kein fahrender Zug „${$("query").value.trim()}“ gefunden.`;
+    setStatus(`Kein fahrender Zug „${$("query").value.trim()}“ gefunden.`, true);
   } else if (found.length === 1) {
     filter = null;
     map.flyTo({ center: position(found[0]), zoom: Math.max(map.getZoom(), 9) });
@@ -537,6 +612,7 @@ map.on("load", () => {
     const train = trainAt(event.point, 8);
     if (train) select(train.id);
     else if (selected) close();
+    else toggleOptions(false);
   });
   const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 10, maxWidth: "280px" });
   map.on("mousemove", (event) => {
