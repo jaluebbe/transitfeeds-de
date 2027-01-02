@@ -51,12 +51,30 @@
   .maplibregl-popup-content { padding: 7px 10px; font: 13px/1.4 system-ui, sans-serif; }
   .maplibregl-popup-content b, .maplibregl-popup-content span { display: block; }
   .close { width: 34px; height: 34px; padding: 0; font-size: 16px; line-height: 1; }
+  #suggestions { list-style: none; margin: 6px 0 2px; padding: 0; max-height: 264px; overflow-y: auto; }
+  #suggestions li { display: flex; gap: 6px; align-items: baseline; min-height: 24px; padding: 5px 8px; border-radius: 5px; cursor: pointer; }
+  #suggestions li[aria-selected=true], #suggestions li:hover { background: #e4ecf2; }
+  #suggestions b { white-space: nowrap; }
+  #suggestions span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--soft); }
+  #suggestions .late { flex: none; }
+  .field { position: relative; flex: 1; min-width: 0; display: flex; }
+  #query { padding-right: 32px; }
+  #query::-webkit-search-cancel-button { display: none; }
+  #clear { position: absolute; right: 1px; top: 1px; bottom: 1px; width: 32px; padding: 0; border: 0; background: none; }
+  #search > button { flex: none; width: 40px; min-height: 36px; padding: 0; position: relative; }
+  #controls.searching #options, #controls.searching #status { display: none; }
+  #search svg { width: 20px; height: 20px; display: block; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+  #toggle[aria-expanded=true] { background: #dbe5ee; }
+  /* Some kinds of trains are hidden. */
+  #toggle.active::after { content: ""; position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border-radius: 50%; background: #c62828; }
   #toggle, .more-toggle { display: none; }
   @media (max-width: 640px) {
     #controls { width: fit-content; max-width: min(300px, calc(100vw - 16px)); left: 8px; top: max(8px, env(safe-area-inset-top)); padding: 6px; }
     #controls form { margin: 0; }
-    #query { flex: 0 0 170px; }
-    #search button[type=submit] { display: none; }
+    .field { flex: 0 0 180px; }
+    #suggestions li { padding: 8px; }
+    #suggestions { max-height: min(280px, 40dvh); }
+    #query { width: 100%; }
     #toggle { display: block; }
     #options { padding: 8px 6px 4px; }
     #controls:not(.open) #options, #controls:not(.open) #status:not(.warning) { display: none; }
@@ -79,11 +97,14 @@
 <div id="map"></div>
 <section id="controls" class="panel">
   <form id="search">
-    <input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="ICE 1072 oder RE7" enterkeyhint="search"
+    <span class="field"><input type="search" id="query" aria-label="Zugnummer oder Linie" placeholder="ICE 1072 oder RE7" enterkeyhint="search"
+      role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggestions"
       autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
-    <button type="submit">Suchen</button>
-    <button type="button" id="toggle" aria-expanded="false" aria-controls="options">Filter</button>
+      <button type="button" id="clear" aria-label="Suche löschen" title="Suche löschen" hidden>✕</button></span>
+    <button type="submit" aria-label="Suchen" title="Suchen"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="M12.7 12.7 17.5 17.5"/></svg></button>
+    <button type="button" id="toggle" aria-label="Zugarten und Legende" title="Zugarten und Legende" aria-expanded="false" aria-controls="options"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 5h8M15 5h3M2 10h2M9 10h9M2 15h9M16 15h2"/><circle cx="12.5" cy="5" r="2.2"/><circle cx="6.5" cy="10" r="2.2"/><circle cx="13.5" cy="15" r="2.2"/></svg></button>
   </form>
+  <ul id="suggestions" role="listbox" aria-label="Vorschläge" hidden></ul>
   <div id="options">
   <div id="groups">
     <label><input type="checkbox" value="long" checked>Fernverkehr<output></output></label>
@@ -212,10 +233,12 @@ function joinCoupled() {
   }
 }
 
+const lineKey = (train) => searchKey(train.line);
+
 function matches(train) {
   const active = [...document.querySelectorAll("#groups input:checked")].map((i) => i.value);
   if (train.id === selected) return true;
-  if (filter) return train.number === filter || (train.line || "").toLowerCase() === filter;
+  if (filter) return train.number === filter || lineKey(train) === filter;
   return active.includes(train.group);
 }
 
@@ -550,28 +573,136 @@ function toggleOptions(open) {
   $("toggle").ariaExpanded = String(open);
 }
 
-$("toggle").onclick = () => toggleOptions(!$("controls").classList.contains("open"));
-$("groups").onchange = draw;
+$("toggle").onclick = () => {
+  suggest("");
+  toggleOptions(!$("controls").classList.contains("open"));
+};
+$("groups").onchange = () => {
+  $("toggle").classList.toggle("active", Boolean(document.querySelector("#groups input:not(:checked)")));
+  draw();
+};
 document.addEventListener("keydown", (event) => { if (event.key === "Escape" && selected) close(); });
-$("query").oninput = () => { if (!$("query").value.trim()) { filter = null; draw(); } };
+const SUGGESTIONS = 30;
+const searchKey = (text) => (text || "").toLowerCase().replace(/\s/g, "");
+
+// Lines and trains for the text typed so far, from the trains already loaded.
+function suggestionsFor(text) {
+  const key = searchKey(text);
+  if (!key) return [];
+  const lines = new Map();
+  const found = [];
+  for (const train of trains) {
+    const line = lineKey(train);
+    if (line.startsWith(key)) lines.set(line, [...(lines.get(line) || []), train]);
+    // Single trains of a line only once the line is complete.
+    if (line === key || (train.number || "").startsWith(key) || (!line && searchKey(train.label).startsWith(key))) found.push(train);
+  }
+  const numeric = (a, b) => a.localeCompare(b, "de", { numeric: true });
+  const several = [...lines].filter(([, members]) => members.length > 1).sort((a, b) => numeric(a[0], b[0]));
+  const single = [...lines].filter(([line, members]) => members.length === 1 && line !== key).map(([, members]) => members[0]);
+  const rest = [...new Set([...found, ...single])]
+    .sort((a, b) => numeric(a.label, b.label) || numeric(a.destination || "", b.destination || ""));
+  return [
+    ...several.map(([line, members]) => ({ label: members[0].line, text: `alle ${members.length} Züge`, run: () => showLine(line) })),
+    ...rest.map((train) => ({
+      label: train.label,
+      text: train.destination ? `nach ${train.destination}` : "",
+      late: minutes(train.delay) > 0 ? `+${minutes(train.delay)}` : "",
+      run: () => goTo(train),
+    })),
+  ].slice(0, SUGGESTIONS);
+}
+
+let suggestions = [];
+let marked = -1;
+
+function suggest(text) {
+  suggestions = suggestionsFor(text);
+  marked = -1;
+  $("suggestions").replaceChildren(...suggestions.map((entry, index) => {
+    const item = el("li");
+    item.id = `suggestion-${index}`;
+    item.role = "option";
+    item.append(el("b", entry.label), el("span", entry.text));
+    if (entry.late) item.append(el("b", entry.late, "late"));
+    // Keeps the focus, so that the list is still there for the click.
+    item.onpointerdown = (event) => { if (event.pointerType === "mouse") event.preventDefault(); };
+    item.onclick = () => choose(entry);
+    return item;
+  }));
+  $("suggestions").scrollTop = 0;
+  $("suggestions").hidden = !suggestions.length;
+  $("controls").classList.toggle("searching", suggestions.length > 0);
+  $("query").ariaExpanded = String(suggestions.length > 0);
+  mark(-1);
+}
+
+function mark(index) {
+  marked = index;
+  [...$("suggestions").children].forEach((item, i) => {
+    item.ariaSelected = String(i === index);
+    if (i === index) item.scrollIntoView({ block: "nearest" });
+  });
+  if (index < 0) $("query").removeAttribute("aria-activedescendant");
+  else $("query").setAttribute("aria-activedescendant", `suggestion-${index}`);
+}
+
+function setQuery(text) {
+  $("query").value = text;
+  $("clear").hidden = !text;
+}
+
+function choose(entry) {
+  setQuery(entry.label);
+  suggest("");
+  $("query").blur();
+  entry.run();
+}
+
+function goTo(train) {
+  filter = null;
+  map.flyTo({ center: position(train), zoom: Math.max(map.getZoom(), 9) });
+  select(train.id);
+}
+
+function showLine(line) {
+  filter = line;
+  const bounds = new maplibregl.LngLatBounds();
+  trains.filter((t) => lineKey(t) === line || t.number === line).forEach((t) => bounds.extend(position(t)));
+  map.fitBounds(bounds, { padding: 80, maxZoom: 10 });
+  draw();
+}
+
+$("query").oninput = () => {
+  setQuery($("query").value);
+  suggest($("query").value);
+  if (!$("query").value.trim()) { filter = null; draw(); }
+};
+$("query").onkeydown = (event) => {
+  if (!suggestions.length) return;
+  if (event.key === "Escape") suggest("");
+  else if (event.key === "ArrowDown") mark((marked + 1) % suggestions.length);
+  else if (event.key === "ArrowUp") mark(marked <= 0 ? suggestions.length - 1 : marked - 1);
+  else return;
+  event.preventDefault();
+  event.stopPropagation();
+};
+$("clear").onclick = () => {
+  setQuery("");
+  $("query").oninput();
+  $("query").focus();
+};
 $("search").onsubmit = (event) => {
   event.preventDefault();
+  if (marked >= 0) return choose(suggestions[marked]);
+  suggest("");
   $("query").blur();
-  const text = $("query").value.trim().toLowerCase().replace(/^(ice|ic|ec|nj|flx|en|rj|rjx|tgv)\s*(?=\d)/, "");
-  filter = text || null;
-  const found = text ? trains.filter((t) => t.number === text || (t.line || "").toLowerCase() === text) : [];
-  if (text && !found.length) {
-    filter = null;
-    setStatus(`Kein fahrender Zug „${$("query").value.trim()}“ gefunden.`, true);
-  } else if (found.length === 1) {
-    filter = null;
-    map.flyTo({ center: position(found[0]), zoom: Math.max(map.getZoom(), 9) });
-    return select(found[0].id);
-  } else if (found.length) {
-    const bounds = new maplibregl.LngLatBounds();
-    found.forEach((t) => bounds.extend(position(t)));
-    map.fitBounds(bounds, { padding: 80, maxZoom: 10 });
-  }
+  const text = searchKey($("query").value).replace(/^(ice|ic|ec|nj|flx|en|rj|rjx|tgv|uex)(?=\d)/, "");
+  const found = text ? trains.filter((t) => t.number === text || lineKey(t) === text) : [];
+  if (found.length === 1) return goTo(found[0]);
+  if (found.length) return showLine(text);
+  filter = null;
+  if (text) setStatus(`Kein fahrender Zug „${$("query").value.trim()}“ gefunden.`, true);
   draw();
 };
 
@@ -666,7 +797,10 @@ map.on("load", () => {
     const train = trainAt(event.point, 8);
     if (train) select(train.id);
     else if (selected) close();
-    else toggleOptions(false);
+    else {
+      toggleOptions(false);
+      suggest("");
+    }
   });
   const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 10, maxWidth: "280px" });
   map.on("mousemove", (event) => {
